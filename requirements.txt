@@ -1,0 +1,6 @@
+psutil>=5.9.0
+numpy>=1.20.0
+py-cpuinfo>=9.0.0
+plotext>=5.2.0,<6.0.0
+matplotlib>=3.5.0
+PyQt6>=6.0.0
