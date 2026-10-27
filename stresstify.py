@@ -1,189 +1,255 @@
+"""
+stresstify: lightweight CPU, RAM and disk stress testing that also checks results.
+
+A stress test is only useful if it notices when the hardware gets an answer wrong,
+so every test here compares its results against a known reference:
+  * CPU  - chained hashes from a fixed seed must always give the same digest;
+  * RAM  - memory is filled with known patterns and read back;
+  * disk - the file read back must match the data written.
+
+Works on Windows, Linux and macOS. On Windows and macOS, call the multi-process
+tests from inside an `if __name__ == '__main__':` block.
+"""
+
+import ctypes
+import gc
 import hashlib
+import multiprocessing
 import os
 import sys
+import tempfile
 import time
 import warnings
-import gc
 from threading import Thread
-import multiprocessing
-from typing import List, Dict, Any, Tuple, Optional, Union
+from typing import Any, Dict, Iterable, List, Optional, Union
 
-import psutil
-import numpy as np
 import cpuinfo
 import plotext as plt
-import matplotlib
-import matplotlib.pyplot as mplt
+import psutil
+
+__version__ = '0.2.0'
+
+__all__ = [
+    'StressTest', 'plot', 'cpu_info', 'memory_info', 'disk_info',
+    'get_cpu_temperature', 'cpu_calculation',
+]
+
+_MB = 1024 * 1024
+_SEED = b'stresstify'
+_INVERT = bytes(range(255, -1, -1))   # bytes.translate table that flips every bit
+
+# A 64 KiB block fits in the L2 cache, so the hash test loads the cores rather than RAM.
+_HASH_BLOCK_SIZE = 64 * 1024
+_HASH_ROUNDS = 64                     # chained hashes per batch, 4 MiB of data
 
 
-def _get_multiprocessing_context():
-    """
-    Returns the appropriate multiprocessing context based on the operating system.
-    Linux: uses 'fork' to avoid forkserver serialization issues in modern Python.
-    Windows & macOS: uses standard multiprocessing context (spawn).
-    """
-    if sys.platform.startswith('linux') and hasattr(multiprocessing, 'get_context'):
-        try:
-            return multiprocessing.get_context('fork')
-        except Exception:
-            pass
-    return multiprocessing
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _mean(values: Iterable[float]) -> float:
+    values = list(values)
+    return round(sum(values) / len(values), 2) if values else 0.0
 
 
-def _set_core_affinity(core_id: int):
-    """
-    Cross-platform CPU core affinity setter.
-    Supports Windows and Linux via psutil and os.
-    Gracefully falls back on macOS and systems where affinity is unsupported.
-    """
+def _mp_context():
+    # 'fork' on Linux lets scripts run without an `if __name__ == '__main__':` guard.
+    # Windows and macOS use 'spawn', which needs the guard.
+    if sys.platform.startswith('linux'):
+        return multiprocessing.get_context('fork')
+    return multiprocessing.get_context()
+
+
+def _usable_cores() -> List[int]:
     try:
-        p = psutil.Process()
-        if hasattr(p, 'cpu_affinity'):
-            p.cpu_affinity([core_id])
-            return
-    except Exception:
-        pass
+        return sorted(psutil.Process().cpu_affinity())
+    except (AttributeError, psutil.Error, OSError):   # macOS has no affinity API
+        return list(range(psutil.cpu_count(logical=True) or os.cpu_count() or 1))
 
+
+def _pin_to_core(core: int):
     try:
-        if hasattr(os, 'sched_setaffinity'):
-            os.sched_setaffinity(0, {core_id})
-    except Exception:
-        pass
+        psutil.Process().cpu_affinity([core])
+    except (AttributeError, psutil.Error, OSError, ValueError):
+        pass  # macOS: the scheduler spreads the workers itself
 
+
+def _require_numpy():
+    try:
+        import numpy
+    except ImportError:
+        raise ImportError("cpu_test() needs numpy: pip install stresstify[legacy]") from None
+    return numpy
+
+
+class _Telemetry:
+    """Collects CPU load, frequency, temperature and RAM usage samples."""
+
+    def __init__(self):
+        self.load: Dict[int, float] = {}
+        self.per_core: Dict[int, List[float]] = {}
+        self.freq: Dict[int, float] = {}
+        self.temp: Dict[int, float] = {}
+        self.ram: Dict[int, float] = {}
+        psutil.cpu_percent(interval=None, percpu=True)  # first call only starts the counters
+
+    def sample(self, key: int, interval: Optional[float] = None):
+        per_core = psutil.cpu_percent(interval=interval, percpu=True)
+        self.per_core[key] = per_core
+        self.load[key] = _mean(per_core)
+        freq = psutil.cpu_freq()
+        self.freq[key] = round(freq.current, 2) if freq else 0.0
+        temp = get_cpu_temperature()
+        if temp is not None:
+            self.temp[key] = temp
+        self.ram[key] = psutil.virtual_memory().percent
+
+    def summary(self) -> Dict[str, Any]:
+        return {
+            'average_cpu_load': _mean(self.load.values()),
+            'average_cpu_freq': _mean(self.freq.values()),
+            'average_temperature': _mean(self.temp.values()) if self.temp else None,
+            'cpu_load_dict': self.load,
+            'cpu_load_per_core_dict': self.per_core,
+            'cpu_freq_dict': self.freq,
+            'temperature_dict': self.temp,
+            'ram_percent_dict': self.ram,
+        }
+
+
+# ---------------------------------------------------------------------------
+# System information and plotting
+# ---------------------------------------------------------------------------
 
 def get_cpu_temperature() -> Optional[float]:
-    """
-    Safely retrieves the current average CPU temperature in Celsius across supported platforms.
-    Returns None if temperature sensors are unavailable or unsupported (e.g. standard Windows/macOS).
-    """
+    """Average CPU temperature in °C, or None where psutil has no sensors (Windows, macOS)."""
     try:
-        if hasattr(psutil, 'sensors_temperatures'):
-            temps = psutil.sensors_temperatures()
-            if temps:
-                for name in ('coretemp', 'k10temp', 'cpu_thermal', 'cpu-thermal', 'soc_thermal', 'acpitz', 'zenpower'):
-                    if name in temps and temps[name]:
-                        vals = [entry.current for entry in temps[name] if entry.current is not None and entry.current > 0]
-                        if vals:
-                            return round(sum(vals) / len(vals), 1)
-
-                for name, entries in temps.items():
-                    vals = [e.current for e in entries if e.current is not None and e.current > 0]
-                    if vals:
-                        return round(sum(vals) / len(vals), 1)
+        temps = psutil.sensors_temperatures() if hasattr(psutil, 'sensors_temperatures') else {}
     except Exception:
-        pass
+        return None
+    if not temps:
+        return None
+    preferred = ('coretemp', 'k10temp', 'zenpower', 'cpu_thermal', 'cpu-thermal', 'soc_thermal', 'acpitz')
+    names = [n for n in preferred if n in temps] + [n for n in temps if n not in preferred]
+    for name in names:
+        values = [e.current for e in temps[name] if e.current and e.current > 0]
+        if values:
+            return round(sum(values) / len(values), 1)
     return None
 
 
-def plot(x: List[Union[int, float]], y: List[Union[int, float]],
-         x_label: str = '', y_label: str = '', title: str = '',
-         plot_type: str = 'window', save_path: Optional[str] = None, **kwargs):
+def plot(x: List[Union[int, float]], y: List[Union[int, float]], x_label: str = '',
+         y_label: str = '', title: str = '', plot_type: str = 'window',
+         save_path: Optional[str] = None):
     """
-    Renders a 2D line plot either in an accurate graphical Matplotlib window or directly in the console.
-    Cross-platform: auto-selects best GUI backend (Qt on Windows/Linux, Cocoa/macOS on Mac, or Tk).
-    Supports 'window', 'matplotlib', and 'console'.
-    Also supports both `plot_type` and legacy `type` arguments for 100% backward compatibility.
+    Draws a line plot in a window (needs matplotlib: pip install stresstify[gui])
+    or in the terminal. Falls back to the terminal if matplotlib is missing.
     """
-    if 'type' in kwargs:
-        plot_type = kwargs['type']
-
-    valid_types = ['console', 'window', 'matplotlib']
+    valid_types = ['console', 'window']
     if plot_type not in valid_types:
         raise ValueError(f"Invalid type '{plot_type}'. Possible types: {', '.join(valid_types)}")
 
-    if plot_type in ('window', 'matplotlib'):
+    if plot_type == 'window':
         try:
+            import matplotlib.pyplot as mplt
+        except ImportError:
+            warnings.warn("matplotlib is not installed (pip install stresstify[gui]), "
+                          "drawing the plot in the console instead.", RuntimeWarning, stacklevel=2)
+        else:
             fig, ax = mplt.subplots(figsize=(10, 5))
-            ax.plot(x, y, color='#1f77b4', marker='o', linewidth=2, markersize=5)
-            if x_label:
-                ax.set_xlabel(x_label, fontsize=12)
-            if y_label:
-                ax.set_ylabel(y_label, fontsize=12)
-            if title:
-                ax.set_title(title, fontsize=14, fontweight='bold')
+            ax.plot(x, y, marker='o', linewidth=2, markersize=4)
+            ax.set_xlabel(x_label)
+            ax.set_ylabel(y_label)
+            ax.set_title(title)
             ax.grid(True, linestyle='--', alpha=0.6)
-            mplt.tight_layout()
-
+            fig.tight_layout()
             if save_path:
                 fig.savefig(save_path, dpi=150)
-                print(f"[График]: Сохранён в {save_path}")
-
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                mplt.show()
+            mplt.show()
             return
-        except Exception as exc:
-            warnings.warn(f"Failed to display GUI window plot ({exc}). Falling back to console plot.", UserWarning)
-            plot_type = 'console'
 
-    if plot_type == 'console':
-        if hasattr(plt, 'clf'):
-            plt.clf()
-        plt.plot(x, y, marker='*', color='red')
-        if x_label:
-            plt.xlabel(x_label)
-        if y_label:
-            plt.ylabel(y_label)
-        if title:
-            plt.title(title)
-        plt.show()
+    plt.clf()
+    plt.plot(x, y, marker='*', color='red')
+    plt.xlabel(x_label)
+    plt.ylabel(y_label)
+    plt.title(title)
+    plt.show()
 
 
 def cpu_info() -> Dict[str, Any]:
-    """Returns detailed hardware and status information about the CPU."""
-    info = {}
-    cpu_name = cpuinfo.get_cpu_info()
-    info['cpu_name'] = cpu_name.get('brand_raw', 'Unknown CPU')
-    info["physical_cores"] = psutil.cpu_count(logical=False)
-    info["logical_cores"] = psutil.cpu_count(logical=True)
+    """CPU name, core counts, frequencies, per-core load and (if available) temperature."""
+    info: Dict[str, Any] = {}
+    info['cpu_name'] = cpuinfo.get_cpu_info().get('brand_raw', 'Unknown CPU')
+    info['physical_cores'] = psutil.cpu_count(logical=False)
+    info['logical_cores'] = psutil.cpu_count(logical=True)
     freq = psutil.cpu_freq()
-    info["max_frequency"] = freq.max if freq else None
-    info["min_frequency"] = freq.min if freq else None
-    info["current_frequency"] = freq.current if freq else None
-    info["cpu_percent"] = psutil.cpu_percent(interval=1, percpu=True)
+    info['max_frequency'] = freq.max if freq else None
+    info['min_frequency'] = freq.min if freq else None
+    info['current_frequency'] = freq.current if freq else None
+    info['cpu_percent'] = psutil.cpu_percent(interval=1, percpu=True)
     temp = get_cpu_temperature()
     if temp is not None:
-        info["temperature_celsius"] = temp
-
+        info['temperature_celsius'] = temp
     return info
 
 
 def memory_info() -> Dict[str, Any]:
-    """Returns information about total, used, and free system RAM."""
+    """Total, used and free RAM in GB, and the percentage in use."""
     vm = psutil.virtual_memory()
-    info = {
+    return {
         'Total_GB': vm.total / (1024 ** 3),
         'Used_GB': vm.used / (1024 ** 3),
         'Free_GB': vm.free / (1024 ** 3),
-        'Percent': vm.percent
+        'Percent': vm.percent,
     }
-    return info
 
 
 def disk_info() -> Dict[str, Dict[str, Any]]:
-    """Returns partition and storage capacity information for all mounted disks across Windows, Linux, and macOS."""
+    """Size and usage of every mounted partition, skipping ones that can't be read."""
     disk_info_dict = {}
-    disk_partitions = psutil.disk_partitions()
-    for partition in disk_partitions:
-        partition_info = {}
+    for partition in psutil.disk_partitions():
         try:
             usage = psutil.disk_usage(partition.mountpoint)
-            partition_info['mountpoint'] = partition.mountpoint
-            partition_info['total_size_GB'] = round(usage.total / (1024 ** 3), 2)
-            partition_info['used_size_GB'] = round(usage.used / (1024 ** 3), 2)
-            partition_info['free_size_GB'] = round(usage.free / (1024 ** 3), 2)
-            partition_info['usage_percent'] = usage.percent
-            disk_info_dict[partition.device] = partition_info
-        except (PermissionError, OSError):
+        except OSError:   # e.g. an empty CD drive on Windows
             continue
+        disk_info_dict[partition.device] = {
+            'mountpoint': partition.mountpoint,
+            'total_size_GB': round(usage.total / (1024 ** 3), 2),
+            'used_size_GB': round(usage.used / (1024 ** 3), 2),
+            'free_size_GB': round(usage.free / (1024 ** 3), 2),
+            'usage_percent': usage.percent,
+        }
     return disk_info_dict
 
 
+# ---------------------------------------------------------------------------
+# Worker processes
+# ---------------------------------------------------------------------------
+
+def _hash_chain(algo: str, block: bytes, rounds: int) -> bytes:
+    """Hashes `block` `rounds` times, feeding each digest into the next round.
+    The same input always gives the same digest, so a different one is a hardware error."""
+    digest = b''
+    for _ in range(rounds):
+        h = hashlib.new(algo, block)
+        h.update(digest)
+        digest = h.digest()
+    return digest
+
+
+def _hash_worker(index: int, core: Optional[int], algo: str, block: bytes, expected: bytes,
+                 stop, batches, errors):
+    if core is not None:
+        _pin_to_core(core)
+    while not stop.is_set():
+        if _hash_chain(algo, block, _HASH_ROUNDS) != expected:
+            errors[index] += 1
+        batches[index] += 1
+
+
 def cpu_calculation(i, size=5000, max_retries=3):
-    """
-    Legacy worker function for matrix multiplication CPU stress testing.
-    Kept for backward compatibility.
-    """
+    """Matrix multiplication worker used by the legacy cpu_test()."""
+    np = _require_numpy()
     for _ in range(max_retries):
         try:
             start_time = time.time()
@@ -192,7 +258,6 @@ def cpu_calculation(i, size=5000, max_retries=3):
 
             cpu_load_samples = []
             cpu_freq_samples = []
-
             result_holder = {}
 
             def do_multiplication():
@@ -209,373 +274,194 @@ def cpu_calculation(i, size=5000, max_retries=3):
             t.join()
             elapsed_time = round(time.time() - start_time, 2)
 
-            del result_holder["result"]
+            result_holder.pop("result", None)
             gc.collect()
 
             return i, elapsed_time, cpu_load_samples, cpu_freq_samples
         except MemoryError:
             time.sleep(0.5)
-            continue
     return i, None, None, None
 
 
-def _heavy_hash_worker(duration_sec: float, core_id: int, hash_algo: str, counter, batch_size: int = 25000):
-    """
-    High-performance, zero-contention CPU burn worker.
-    Cross-platform: uses _set_core_affinity to pin to core on Windows and Linux,
-    and runs tight cryptographic hashing to lock 100% CPU capacity.
-    """
-    _set_core_affinity(core_id)
+# ---------------------------------------------------------------------------
+# Disk helpers
+# ---------------------------------------------------------------------------
 
-    t_end = time.time() + duration_sec
-    hasher_factory = getattr(hashlib, hash_algo, hashlib.sha256)
-    data = os.urandom(64)
-    local_ops = 0
-
-    while time.time() < t_end:
-        for _ in range(batch_size):
-            data = hasher_factory(data).digest()
-        local_ops += batch_size
-
-    if local_ops > 0:
-        with counter.get_lock():
-            counter.value += local_ops
+def _write_all(f, data: bytes):
+    view = memoryview(data)
+    while view:
+        view = view[f.write(view):]
 
 
-def _aggressive_ram_proc(duration_sec: float, core_id: int, size_bytes: int):
-    """
-    Multiprocessing worker for ram_test.
-    Pins to dedicated core (Windows/Linux) and executes vectorized float32 SIMD ops,
-    saturating memory bus, CPU cache, and 100% of the core without GIL bottlenecks.
-    """
-    _set_core_affinity(core_id)
+def _read_all(f, buf: bytearray) -> int:
+    view = memoryview(buf)
+    total = 0
+    while total < len(buf):
+        n = f.readinto(view[total:])
+        if not n:
+            break
+        total += n
+    return total
 
-    t_end = time.time() + duration_sec
-    elements = max(int(size_bytes // 4), 262144)
-    try:
-        data = np.ones(elements, dtype=np.float32)
-    except MemoryError:
-        data = np.ones(262144, dtype=np.float32)
 
-    while time.time() < t_end:
-        data *= 1.00001
-        data += 0.00001
+def _bypass_cache(f):
+    """macOS: don't keep this file's data in the page cache."""
+    if sys.platform == 'darwin':
+        import fcntl
+        fcntl.fcntl(f.fileno(), getattr(fcntl, 'F_NOCACHE', 48), 1)
 
+
+def _flush_to_disk(f) -> bool:
+    """Forces written data onto the drive. Returns True if the next read will come from
+    the drive too, False if it may still be served from the OS cache (Windows)."""
+    if sys.platform == 'darwin':
+        import fcntl
+        fcntl.fcntl(f.fileno(), getattr(fcntl, 'F_FULLFSYNC', 51))
+        return True
+    os.fsync(f.fileno())
+    if hasattr(os, 'posix_fadvise'):   # Linux: drop the now-clean pages from the cache
+        os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+        return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
 
 class StressTest:
-    """
-    StressTest provides methods to stress test and benchmark CPU, RAM, and Disk
-    with real-time hardware telemetry and visualization.
-    Fully cross-platform: Windows, Linux, macOS.
-    """
+    """CPU, RAM and disk stress tests with error detection and live telemetry."""
 
     def __init__(self, debug: bool = False):
-        """
-        Initializes the StressTest instance.
-        Allows configuring the default debug mode (compatible with `StressTest(debug=True)`).
-        """
         self.default_debug = debug
 
     def _resolve_debug(self, debug: Optional[bool]) -> bool:
         return self.default_debug if debug is None else debug
 
-    def ram_test(self, size_mb: int = 32, duration_sec: int = 60, debug: Optional[bool] = None,
-                 visualize: bool = False, plot_type: str = 'window',
-                 max_ram_percent: float = 90.0, **kwargs) -> Dict[str, Any]:
-        """
-        Extreme RAM & Memory Controller stress test.
-        Cross-platform support for Windows, Linux, and macOS:
-        1. Allocates RAM across ALL CPU cores up to `max_ram_percent`.
-        2. Pins worker processes to EVERY logical thread with CPU affinity (Windows/Linux),
-           hammering memory throughput and pinning all CPU cores to 100.0%.
-        3. Measures RAM usage, CPU load, CPU frequency, and temperature every second.
-        """
-        if 'size' in kwargs and kwargs['size'] is not None:
-            size_mb = kwargs['size']
-        if 'type' in kwargs:
-            plot_type = kwargs['type']
+    # ---- CPU ----------------------------------------------------------------
 
+    def cpu_hash_test(self, duration_sec: float = 60, cores: Optional[int] = None,
+                      hash_algo: str = 'sha256', debug: Optional[bool] = None,
+                      visualize: bool = False, plot_type: str = 'window',
+                      x_label: str = 'Time (s)', y_label: str = 'CPU Load (%)',
+                      title: str = 'CPU Hash Stress Test') -> Dict[str, Any]:
+        """
+        Loads every logical CPU with chained hashing and checks each result.
+
+        Every worker repeats the same hash chain from a fixed seed, so each batch must
+        produce the reference digest computed before the test, while the CPU was cool.
+        A different digest means the CPU made a calculation error under load
+        (unstable overclock or undervolt, overheating, weak power delivery).
+        Workers are pinned one per core where the OS allows it (Windows, Linux),
+        so errors are reported per core.
+        """
         debug = self._resolve_debug(debug)
-        ctx = _get_multiprocessing_context()
-        cores = psutil.cpu_count(logical=True) or multiprocessing.cpu_count() or 4
-
-        vm = psutil.virtual_memory()
-        target_bytes = vm.total * (max_ram_percent / 100.0)
-        needed_bytes = max(100 * 1024 * 1024, int(target_bytes - vm.used))
-        per_proc_bytes = needed_bytes // (cores * 2)
-
-        processes = []
-        for core_id in range(cores):
-            for _ in range(2):
-                p = ctx.Process(
-                    target=_aggressive_ram_proc,
-                    args=(duration_sec + 2.0, core_id, per_proc_bytes)
-                )
-                p.daemon = True
-                processes.append(p)
-                p.start()
-
-        ram_stats = {}
-        cpu_load_stats = {}
-        cpu_freq_stats = {}
-        temp_stats = {}
-
-        start_time = time.time()
-        second = 1
-        psutil.cpu_percent(interval=None)
-
         try:
-            while time.time() - start_time < duration_sec:
-                cpu_p = psutil.cpu_percent(interval=1.0)
-                mem_p = psutil.virtual_memory().percent
+            hashlib.new(hash_algo).digest()
+        except (ValueError, TypeError):
+            raise ValueError(f"Unsupported hash algorithm '{hash_algo}'") from None
 
-                cpu_load_stats[second] = cpu_p
-                ram_stats[second] = f'{mem_p:.2f}%'
+        usable = _usable_cores()
+        workers = cores or len(usable)
+        pinned = workers <= len(usable)
+        block = hashlib.shake_256(_SEED).digest(_HASH_BLOCK_SIZE)
+        expected = _hash_chain(hash_algo, block, _HASH_ROUNDS)
 
-                freq = psutil.cpu_freq()
-                cpu_freq_stats[second] = freq.current if freq else 0.0
+        ctx = _mp_context()
+        stop = ctx.Event()
+        batches = ctx.Array('Q', workers, lock=False)
+        errors = ctx.Array('Q', workers, lock=False)
+        procs = [
+            ctx.Process(target=_hash_worker, daemon=True,
+                        args=(i, usable[i] if pinned else None, hash_algo, block, expected,
+                              stop, batches, errors))
+            for i in range(workers)
+        ]
+        for p in procs:
+            p.start()
 
-                temp = get_cpu_temperature()
-                if temp is not None:
-                    temp_stats[second] = temp
-
+        telemetry = _Telemetry()
+        hash_rate: Dict[int, int] = {}
+        done = 0
+        measured = 0.0
+        start = time.perf_counter()
+        try:
+            second = 1
+            while time.perf_counter() - start < duration_sec:
+                telemetry.sample(second, interval=1.0)
+                now_done = sum(batches)
+                hash_rate[second] = (now_done - done) * _HASH_ROUNDS
+                done = now_done
+                measured = time.perf_counter() - start
                 second += 1
         finally:
-            for p in processes:
-                p.join(timeout=1.0)
+            stop.set()
+            for p in procs:
+                p.join(timeout=5)
                 if p.is_alive():
                     p.terminate()
-            gc.collect()
+                    p.join()
 
-        elapsed_time = round(time.time() - start_time, 2)
+        # A worker that died or hung instead of stopping cleanly is a failure too.
+        crashed = [i for i, p in enumerate(procs) if p.exitcode != 0]
+        label = (lambda i: usable[i]) if pinned else (lambda i: i)
+        errors_per_core = {label(i): errors[i] for i in range(workers)}
+        failed = sorted({label(i) for i in range(workers) if errors[i] or i in crashed})
+        total_errors = sum(errors)
+        total_hashes = done * _HASH_ROUNDS
+        measured = max(measured, 1e-6)
 
-        if visualize and ram_stats:
-            x_vals = list(ram_stats.keys())
-            y_vals = [float(v.rstrip('%')) for v in ram_stats.values()]
-            plot(x_vals, y_vals, x_label='Time (s)', y_label='RAM Usage (%)',
-                 title='RAM Stress Test', plot_type=plot_type)
+        if visualize and telemetry.load:
+            plot(list(telemetry.load), list(telemetry.load.values()),
+                 x_label=x_label, y_label=y_label, title=title, plot_type=plot_type)
 
-        if debug:
-            result = {
-                'elapsed_time': elapsed_time,
-                'ram_used': ram_stats,
-                'cpu_load_dict': cpu_load_stats,
-                'cpu_freq_dict': cpu_freq_stats,
-                'temperature_dict': temp_stats
-            }
+        summary = telemetry.summary()
+        result = {
+            'duration_sec': round(measured, 2),
+            'hashes_per_second': round(total_hashes / measured, 2),
+            'average_cpu_load': summary['average_cpu_load'],
+            'average_temperature': summary['average_temperature'],
+            'errors': total_errors,
+            'stable': total_errors == 0 and not crashed,
+        }
+        if not debug:
             return result
-
-        return {'elapsed_time': elapsed_time, 'ram_used': None}
-
-    def memory_test(self, debug: Optional[bool] = None, size: int = 128 * 1024 ** 2,
-                    iterations: int = 5, duration_sec: Optional[int] = None,
-                    visualize: bool = False, plot_type: str = 'window',
-                    test_disk: bool = False, **kwargs) -> Any:
-        """
-        Benchmarks real RAM read/write throughput and latency while monitoring CPU and frequency.
-        Cross-platform across Windows, Linux, and macOS.
-        """
-        if 'type' in kwargs:
-            plot_type = kwargs['type']
-
-        if test_disk:
-            return self.disk_test(debug=debug, size=size, iterations=iterations,
-                                  duration_sec=duration_sec, visualize=visualize,
-                                  plot_type=plot_type, **kwargs)
-
-        debug = self._resolve_debug(debug)
-        write_speeds = {}
-        read_speeds = {}
-        cpu_loads = {}
-        cpu_freqs = {}
-        ram_percents = {}
-        temps = {}
-
-        chunk_bytes = int(size)
-        num_elements = chunk_bytes // 8
-
-        start_benchmark_time = time.time()
-        i = 1
-
-        while True:
-            if duration_sec is not None:
-                if time.time() - start_benchmark_time >= duration_sec:
-                    break
-            else:
-                if i > iterations:
-                    break
-
-            # 1. RAM Sequential Write Test
-            t0 = time.perf_counter()
-            arr = np.ones(num_elements, dtype=np.float64)
-            arr *= 2.5
-            write_time = max(time.perf_counter() - t0, 1e-6)
-            write_speed_mb = round((chunk_bytes / (1024 * 1024)) / write_time, 2)
-            write_speeds[i] = write_speed_mb
-
-            # 2. RAM Sequential Read Test
-            t1 = time.perf_counter()
-            _ = float(np.sum(arr))
-            read_time = max(time.perf_counter() - t1, 1e-6)
-            read_speed_mb = round((chunk_bytes / (1024 * 1024)) / read_time, 2)
-            read_speeds[i] = read_speed_mb
-
-            del arr
-            gc.collect()
-
-            cpu_p = psutil.cpu_percent(interval=None)
-            cpu_loads[i] = cpu_p
-
-            freq = psutil.cpu_freq()
-            cpu_freqs[i] = freq.current if freq else 0.0
-
-            ram_p = psutil.virtual_memory().percent
-            ram_percents[i] = ram_p
-
-            temp = get_cpu_temperature()
-            if temp is not None:
-                temps[i] = temp
-
-            i += 1
-
-        avg_write_speed = round(sum(write_speeds.values()) / len(write_speeds), 2) if write_speeds else 0.0
-        avg_read_speed = round(sum(read_speeds.values()) / len(read_speeds), 2) if read_speeds else 0.0
-        avg_cpu_load = round(sum(cpu_loads.values()) / len(cpu_loads), 2) if cpu_loads else 0.0
-        avg_cpu_freq = round(sum(cpu_freqs.values()) / len(cpu_freqs), 2) if cpu_freqs else 0.0
-
-        if visualize and cpu_loads:
-            x_vals = list(cpu_loads.keys())
-            y_vals = list(cpu_loads.values())
-            plot(x_vals, y_vals, x_label='Iteration', y_label='CPU Load (%)',
-                 title='RAM Benchmark - CPU Load', plot_type=plot_type)
-
-        if debug:
-            return {
-                'average_write_speed_mb': avg_write_speed,
-                'average_read_speed_mb': avg_read_speed,
-                'write_speed_dict': write_speeds,
-                'read_speed_dict': read_speeds,
-                'average_cpu_load': avg_cpu_load,
-                'average_cpu_freq': avg_cpu_freq,
-                'cpu_load_dict': cpu_loads,
-                'cpu_freq_dict': cpu_freqs,
-                'ram_used_dict': ram_percents,
-                'temperature_dict': temps
-            }
-        else:
-            return avg_write_speed, avg_read_speed, round(sum(cpu_loads.values()) / len(cpu_loads), 2)
-
-    def disk_test(self, debug: Optional[bool] = None, size: int = 128 * 1024 ** 2,
-                  iterations: int = 10, duration_sec: Optional[int] = None, **kwargs) -> Any:
-        """
-        Tests disk write and read speeds by repeatedly writing and reading a binary file.
-        Fully compatible across Windows, Linux, and macOS with robust file unlock handling.
-        """
-        debug = self._resolve_debug(debug)
-        filename = 'testfile.bin'
-
-        write_time_dict = {}
-        read_time_dict = {}
-        write_dict = {}
-        read_dict = {}
-
-        data = os.urandom(size)
-        start_benchmark_time = time.time()
-        i = 1
-
-        try:
-            while True:
-                if duration_sec is not None:
-                    if time.time() - start_benchmark_time >= duration_sec:
-                        break
-                else:
-                    if i > iterations:
-                        break
-
-                start_time = time.time()
-                with open(filename, 'wb') as file:
-                    file.write(data)
-                elapsed_time = round(time.time() - start_time, 2)
-
-                start_time = time.time()
-                with open(filename, 'rb') as file:
-                    _ = file.read()
-                elapsed_time2 = round(time.time() - start_time, 2)
-
-                for _ in range(5):
-                    try:
-                        if os.path.exists(filename):
-                            os.remove(filename)
-                        break
-                    except PermissionError:
-                        time.sleep(0.1)
-
-                write_speed_mb = round((size / (1024 * 1024)) / max(elapsed_time, 0.001), 2)
-                read_speed_mb = round((size / (1024 * 1024)) / max(elapsed_time2, 0.001), 2)
-
-                write_time_dict[i] = elapsed_time
-                read_time_dict[i] = elapsed_time2
-                write_dict[i] = write_speed_mb
-                read_dict[i] = read_speed_mb
-
-                if not debug and duration_sec is None:
-                    return write_speed_mb, read_speed_mb, elapsed_time
-
-                i += 1
-        finally:
-            if os.path.exists(filename):
-                try:
-                    os.remove(filename)
-                except Exception:
-                    pass
-
-        if debug:
-            average_write_speed = round(sum(write_dict.values()) / len(write_dict), 2) if write_dict else 0.0
-            write_average_time = round(sum(write_time_dict.values()) / len(write_time_dict), 2) if write_time_dict else 0.0
-            average_read_speed = round(sum(read_dict.values()) / len(read_dict), 2) if read_dict else 0.0
-            read_average_time = round(sum(read_time_dict.values()) / len(read_time_dict), 2) if read_time_dict else 0.0
-
-            return {
-                'average_write_speed_mb': average_write_speed,
-                'average_write_time_s': write_average_time,
-                'average_read_speed_mb': average_read_speed,
-                'read_average_time_s': read_average_time,
-                'write_dict': write_dict,
-                'read_dict': read_dict,
-                'write_time_dict': write_time_dict,
-                'read_time_dict': read_time_dict
-            }
-        else:
-            avg_write = round(sum(write_dict.values()) / len(write_dict), 2) if write_dict else 0.0
-            avg_read = round(sum(read_dict.values()) / len(read_dict), 2) if read_dict else 0.0
-            avg_time = round(sum(write_time_dict.values()) / len(write_time_dict), 2) if write_time_dict else 0.0
-            return avg_write, avg_read, avg_time
+        result.update({
+            'cores_used': workers,
+            'hash_algorithm': hash_algo,
+            'total_hashes': total_hashes,
+            'crashed_workers': len(crashed),
+            'errors_per_core': errors_per_core,
+            'failed_cores': failed,
+            'hash_rate_dict': hash_rate,
+        })
+        result.update(summary)
+        return result
 
     def cpu_test(self, size: int = 11585, iterations: int = 11, debug: Optional[bool] = None,
                  visualize: bool = False, x_label: str = '', y_label: str = '',
-                 title: str = '', plot_type: str = 'window', **kwargs) -> Any:
+                 title: str = '', plot_type: str = 'window') -> Any:
         """
-        Deprecated legacy CPU test utilizing matrix multiplication.
-        Kept to maintain strict backward compatibility. Use cpu_hash_test() instead.
+        Legacy matrix multiplication load test. Deprecated: use cpu_hash_test(),
+        which also detects calculation errors. Needs numpy (pip install stresstify[legacy]).
         """
-        warnings.warn(
-            "cpu_test() is deprecated and may cause high memory overhead; please use cpu_hash_test() instead.",
-            DeprecationWarning,
-            stacklevel=2
-        )
-        if 'type' in kwargs:
-            plot_type = kwargs['type']
-
+        warnings.warn("cpu_test() is deprecated, use cpu_hash_test()", DeprecationWarning, stacklevel=2)
+        _require_numpy()
         debug = self._resolve_debug(debug)
+
         start_cpu_load = psutil.cpu_percent(interval=1)
         freq = psutil.cpu_freq()
-        start_cpu_freq = freq.current if freq else 0.0
-
-        cpu_load_dict = {'start': start_cpu_load}
-        cpu_freq_dict = {'start': start_cpu_freq}
+        cpu_load_dict: Dict[Any, Any] = {'start': start_cpu_load}
+        cpu_freq_dict: Dict[Any, Any] = {'start': freq.current if freq else 0.0}
         time_dict = {}
 
-        with multiprocessing.Pool(processes=multiprocessing.cpu_count()) as pool:
+        # Each task holds three size x size float64 matrices; run only as many at once
+        # as fit in free memory, so the OS doesn't kill the test for running out of RAM.
+        per_task = 3 * size * size * 8
+        fit = int(psutil.virtual_memory().available * 0.8 // per_task)
+        processes = max(1, min(os.cpu_count() or 1, iterations, fit))
+
+        with _mp_context().Pool(processes=processes) as pool:
             results = pool.starmap(cpu_calculation, [(i, size) for i in range(1, iterations + 1)])
 
         for i, elapsed_time, cpu_load_list, cpu_freq_list in results:
@@ -588,139 +474,257 @@ class StressTest:
             if elapsed_time is not None:
                 time_dict[i] = elapsed_time
 
-        if debug:
-            valid_cpu_loads = [sum(loads) / len(loads) for loads in cpu_load_dict.values() if isinstance(loads, list)]
-            valid_cpu_freqs = [sum(freqs) / len(freqs) for freqs in cpu_freq_dict.values() if isinstance(freqs, list)]
-            valid_times = [t for t in time_dict.values() if t is not None]
-
-            average_cpu_load = round(sum(valid_cpu_loads) / len(valid_cpu_loads), 2) if valid_cpu_loads else 0
-            average_cpu_freq = round(sum(valid_cpu_freqs) / len(valid_cpu_freqs), 2) if valid_cpu_freqs else 0
-            average_time = round(sum(valid_times) / len(valid_times), 2) if valid_times else 0
-
-            cpu_full_dict = {
-                'average_cpu_load': average_cpu_load,
-                'average_cpu_freq': average_cpu_freq,
-                'average_time': average_time,
-                'cpu_load_dict': cpu_load_dict,
-                'cpu_freq_dict': cpu_freq_dict,
-                'time_dict': time_dict
-            }
-            if visualize and 1 in cpu_load_dict and isinstance(cpu_load_dict[1], list):
-                x = list(range(1, len(cpu_load_dict[1]) + 1))
-                y = cpu_load_dict[1]
-                plot(x, y, title=title, x_label=x_label, y_label=y_label, plot_type=plot_type)
-
-            return cpu_full_dict
-        else:
+        if not debug:
             return results[0][1] if results and results[0][1] is not None else 0
 
-    def cpu_hash_test(self, duration_sec: int = 60, cores: Optional[int] = None,
-                      hash_algo: str = 'sha256', debug: Optional[bool] = None,
-                      visualize: bool = False, plot_type: str = 'window',
-                      x_label: str = 'Time (s)', y_label: str = 'CPU Load (%)',
-                      title: str = 'CPU Hash Stress Test', **kwargs) -> Dict[str, Any]:
-        """
-        Extremely intensive multi-process CPU stress test.
-        Cross-platform: Windows, Linux, macOS.
-        Pins worker processes via CPU affinity across ALL logical threads (Windows/Linux)
-        and saturates 100.0% of CPU capacity with cryptographic hashing.
-        Monitors per-core loads, frequencies, and temperatures every second.
-        """
-        if 'type' in kwargs:
-            plot_type = kwargs['type']
+        loads = [_mean(v) for v in cpu_load_dict.values() if isinstance(v, list) and v]
+        freqs = [_mean(v) for v in cpu_freq_dict.values() if isinstance(v, list) and v]
+        if visualize and isinstance(cpu_load_dict.get(1), list):
+            y = cpu_load_dict[1]
+            plot(list(range(1, len(y) + 1)), y, x_label=x_label, y_label=y_label,
+                 title=title, plot_type=plot_type)
+        return {
+            'average_cpu_load': _mean(loads),
+            'average_cpu_freq': _mean(freqs),
+            'average_time': _mean(time_dict.values()),
+            'cpu_load_dict': cpu_load_dict,
+            'cpu_freq_dict': cpu_freq_dict,
+            'time_dict': time_dict,
+        }
 
+    # ---- RAM ----------------------------------------------------------------
+
+    def ram_test(self, size_mb: int = 8, duration_sec: float = 30, debug: Optional[bool] = None,
+                 visualize: bool = False, plot_type: str = 'window',
+                 max_ram_percent: float = 90.0) -> Dict[str, Any]:
+        """
+        Fills RAM with known patterns in `size_mb` blocks until `max_ram_percent` of system
+        memory is in use, then keeps reading every block back and rewriting it with the
+        inverted pattern until `duration_sec` runs out. A block that doesn't match its
+        pattern is a memory error.
+
+        The cap keeps the OS from killing this or other programs for lack of memory.
+        """
         debug = self._resolve_debug(debug)
-        ctx = _get_multiprocessing_context()
+        block_size = int(size_mb * _MB)
+        # Pseudo-random data, so memory compression (macOS, zram) can't shrink it.
+        # The second pattern is the bitwise inverse: every bit gets checked as 0 and as 1.
+        pattern_a = hashlib.shake_256(_SEED).digest(block_size)
+        patterns = (pattern_a, pattern_a.translate(_INVERT))
 
-        if cores is None:
-            cores = psutil.cpu_count(logical=True) or multiprocessing.cpu_count() or 4
-
-        counter = ctx.Value('Q', 0)
-        processes = []
-
-        # Launch 2 pinned workers per core to guarantee solid 100.0% load on every thread
-        for core_id in range(cores):
-            for _ in range(2):
-                p = ctx.Process(
-                    target=_heavy_hash_worker,
-                    args=(duration_sec + 2.0, core_id, hash_algo, counter)
-                )
-                p.daemon = True
-                processes.append(p)
-                p.start()
-
-        cpu_load_dict = {}
-        cpu_freq_dict = {}
-        temperature_dict = {}
-        cpu_load_per_core_dict = {}
-
-        start_time = time.time()
+        blocks: List[bytearray] = []
+        phases: List[int] = []
+        ram_stats: Dict[float, str] = {}
+        error_details: List[Dict[str, Any]] = []
+        errors = 0
+        passes = 0
+        telemetry = _Telemetry()
+        start = time.perf_counter()
+        next_sample = 1.0
         second = 1
 
-        psutil.cpu_percent(interval=None, percpu=True)
+        def time_left() -> bool:
+            nonlocal next_sample, second
+            elapsed = time.perf_counter() - start
+            if elapsed >= next_sample:
+                telemetry.sample(second)
+                ram_stats[round(elapsed, 2)] = f'{telemetry.ram[second]:.2f}%'
+                second += 1
+                next_sample += 1.0
+            return elapsed < duration_sec
+
+        def check_and_flip(index: int):
+            nonlocal errors
+            block = blocks[index]
+            expected = patterns[phases[index]]
+            if block != expected:
+                errors += 1
+                if len(error_details) < 10:
+                    bad = sum(1 for got, want in zip(block, expected) if got != want)
+                    error_details.append({'block': index, 'bad_bytes': bad,
+                                          'time_s': round(time.perf_counter() - start, 2)})
+            phases[index] ^= 1
+            block[:] = patterns[phases[index]]
 
         try:
-            while time.time() - start_time < duration_sec:
-                per_core = psutil.cpu_percent(interval=1.0, percpu=True)
-                avg_load = round(sum(per_core) / len(per_core), 2) if per_core else 0.0
+            # 1. Fill memory, alternating patterns between neighbouring blocks.
+            while time_left() and psutil.virtual_memory().percent < max_ram_percent:
+                block = bytearray(block_size)
+                phase = len(blocks) % 2
+                block[:] = patterns[phase]
+                blocks.append(block)
+                phases.append(phase)
+        except MemoryError:
+            pass
 
-                cpu_load_dict[second] = avg_load
-                cpu_load_per_core_dict[second] = per_core
+        # 2. Check and invert every block until the time is up.
+        while blocks and time_left():
+            for index in range(len(blocks)):
+                check_and_flip(index)
+                if not time_left():
+                    break
+            else:
+                passes += 1
+        # Always check everything at least once, even if filling took all the time.
+        if blocks and passes == 0:
+            for index in range(len(blocks)):
+                check_and_flip(index)
+            passes = 1
 
-                freq = psutil.cpu_freq()
-                cpu_freq_dict[second] = round(freq.current, 2) if freq else 0.0
+        elapsed_time = round(time.perf_counter() - start, 2)
+        allocated_mb = round(len(blocks) * block_size / _MB, 2)
+        del blocks
+        gc.collect()
 
-                temp = get_cpu_temperature()
-                if temp is not None:
-                    temperature_dict[second] = temp
+        if visualize and ram_stats:
+            plot(list(ram_stats), [float(v.rstrip('%')) for v in ram_stats.values()],
+                 x_label='Time (s)', y_label='RAM Usage (%)', title='RAM Stress Test',
+                 plot_type=plot_type)
 
-                second += 1
-        finally:
-            for p in processes:
-                p.join(timeout=2)
-                if p.is_alive():
-                    p.terminate()
-
-        actual_duration = max(round(time.time() - start_time, 2), 0.001)
-        total_hashes = counter.value
-        hashes_per_second = round(total_hashes / actual_duration, 2)
-
-        valid_loads = list(cpu_load_dict.values())
-        avg_cpu_load = round(sum(valid_loads) / len(valid_loads), 2) if valid_loads else 0.0
-
-        valid_freqs = list(cpu_freq_dict.values())
-        avg_cpu_freq = round(sum(valid_freqs) / len(valid_freqs), 2) if valid_freqs else 0.0
-
-        valid_temps = list(temperature_dict.values())
-        avg_temp = round(sum(valid_temps) / len(valid_temps), 2) if valid_temps else None
-
-        if visualize and cpu_load_dict:
-            x_vals = list(cpu_load_dict.keys())
-            y_vals = list(cpu_load_dict.values())
-            plot(x_vals, y_vals, x_label=x_label, y_label=y_label,
-                 title=title, plot_type=plot_type)
-
-        result = {
-            'duration_sec': actual_duration,
-            'cores_used': cores,
-            'hash_algorithm': hash_algo,
-            'total_hashes': total_hashes,
-            'hashes_per_second': hashes_per_second,
-            'average_cpu_load': avg_cpu_load,
-            'average_cpu_freq': avg_cpu_freq,
-            'average_temperature': avg_temp,
-            'cpu_load_dict': cpu_load_dict,
-            'cpu_load_per_core_dict': cpu_load_per_core_dict,
-            'cpu_freq_dict': cpu_freq_dict,
-            'temperature_dict': temperature_dict
+        result: Dict[str, Any] = {
+            'elapsed_time': elapsed_time,
+            'ram_used': ram_stats if debug else None,
+            'errors': errors,
+            'stable': errors == 0,
         }
-
         if debug:
-            return result
+            result.update({
+                'allocated_mb': allocated_mb,
+                'passes': passes,
+                'error_details': error_details,
+            })
+            result.update(telemetry.summary())
+        return result
 
-        return {
-            'duration_sec': actual_duration,
-            'hashes_per_second': hashes_per_second,
-            'average_cpu_load': avg_cpu_load,
-            'average_temperature': avg_temp
+    def ram_benchmark(self, size: int = 128 * _MB, iterations: int = 5,
+                      duration_sec: Optional[float] = None, debug: Optional[bool] = None,
+                      visualize: bool = False, plot_type: str = 'window') -> Any:
+        """
+        Measures sequential RAM write speed (memset) and read speed (full scan) in MB/s.
+        Runs `iterations` times, or for `duration_sec` seconds if given.
+        """
+        debug = self._resolve_debug(debug)
+        buf = bytearray(size)
+        view = (ctypes.c_char * size).from_buffer(buf)
+        address = ctypes.addressof(view)
+        ctypes.memset(address, 1, size)   # touch every page once so the timings skip page faults
+
+        writes: Dict[int, float] = {}
+        reads: Dict[int, float] = {}
+        telemetry = _Telemetry()
+        start = time.perf_counter()
+        i = 1
+        while (i <= iterations) if duration_sec is None else (time.perf_counter() - start < duration_sec):
+            t = time.perf_counter()
+            ctypes.memset(address, i % 255 + 1, size)
+            write_time = time.perf_counter() - t
+
+            t = time.perf_counter()
+            buf.find(b'\x00')   # never matches, so it scans the whole buffer
+            read_time = time.perf_counter() - t
+
+            writes[i] = round(size / _MB / max(write_time, 1e-9), 2)
+            reads[i] = round(size / _MB / max(read_time, 1e-9), 2)
+            telemetry.sample(i)
+            i += 1
+
+        del view, buf
+        gc.collect()
+
+        if visualize and reads:
+            plot(list(reads), list(reads.values()), x_label='Iteration',
+                 y_label='Read speed (MB/s)', title='RAM Benchmark', plot_type=plot_type)
+
+        if not debug:
+            return _mean(writes.values()), _mean(reads.values())
+        result = {
+            'average_write_speed_mb': _mean(writes.values()),
+            'average_read_speed_mb': _mean(reads.values()),
+            'write_speed_dict': writes,
+            'read_speed_dict': reads,
         }
+        result.update(telemetry.summary())
+        return result
+
+    # ---- Disk ---------------------------------------------------------------
+
+    def disk_test(self, debug: Optional[bool] = None, size: int = 128 * _MB,
+                  iterations: int = 10, duration_sec: Optional[float] = None,
+                  path: Optional[str] = None) -> Any:
+        """
+        Writes `size` bytes of random data to a temporary file, reads it back and checks
+        it matches. Runs `iterations` times, or for `duration_sec` seconds if given.
+        The file goes in `path` (default: the current directory) and is always deleted.
+
+        Writes are flushed to the drive. On Linux and macOS reads bypass the OS cache;
+        on Windows they may come from the cache (see `read_cache_bypassed`).
+        """
+        debug = self._resolve_debug(debug)
+        data = os.urandom(size)
+        buf = bytearray(size)
+        fd, filename = tempfile.mkstemp(prefix='stresstify-', suffix='.bin', dir=path or os.getcwd())
+        os.close(fd)
+
+        write_dict: Dict[int, float] = {}
+        read_dict: Dict[int, float] = {}
+        write_time_dict: Dict[int, float] = {}
+        read_time_dict: Dict[int, float] = {}
+        errors = 0
+        cache_bypassed = True
+        start = time.perf_counter()
+        i = 1
+        try:
+            while (i <= iterations) if duration_sec is None else (time.perf_counter() - start < duration_sec):
+                t = time.perf_counter()
+                with open(filename, 'wb', buffering=0) as f:
+                    _bypass_cache(f)
+                    _write_all(f, data)
+                    cache_bypassed = _flush_to_disk(f) and cache_bypassed
+                write_time = max(time.perf_counter() - t, 1e-9)
+
+                t = time.perf_counter()
+                with open(filename, 'rb', buffering=0) as f:
+                    _bypass_cache(f)
+                    read = _read_all(f, buf)
+                read_time = max(time.perf_counter() - t, 1e-9)
+
+                if read != size or buf != data:
+                    errors += 1
+
+                write_dict[i] = round(size / _MB / write_time, 2)
+                read_dict[i] = round(size / _MB / read_time, 2)
+                write_time_dict[i] = round(write_time, 4)
+                read_time_dict[i] = round(read_time, 4)
+                i += 1
+        finally:
+            try:
+                os.remove(filename)
+            except OSError:
+                pass
+
+        if errors:
+            warnings.warn(f"disk_test: data read back did not match in {errors} of {i - 1} runs",
+                          RuntimeWarning, stacklevel=2)
+
+        if not debug:
+            return _mean(write_dict.values()), _mean(read_dict.values()), _mean(write_time_dict.values())
+        return {
+            'average_write_speed_mb': _mean(write_dict.values()),
+            'average_write_time_s': _mean(write_time_dict.values()),
+            'average_read_speed_mb': _mean(read_dict.values()),
+            'read_average_time_s': _mean(read_time_dict.values()),
+            'write_dict': write_dict,
+            'read_dict': read_dict,
+            'write_time_dict': write_time_dict,
+            'read_time_dict': read_time_dict,
+            'errors': errors,
+            'read_cache_bypassed': cache_bypassed,
+        }
+
+    def memory_test(self, debug: Optional[bool] = None, size: int = 128 * _MB) -> Any:
+        """Deprecated name of disk_test(): despite the name, it has always tested the disk."""
+        warnings.warn("memory_test() tests the disk and is deprecated, use disk_test()",
+                      DeprecationWarning, stacklevel=2)
+        debug = self._resolve_debug(debug)
+        # 0.1.x returned the first run without debug and the average of 10 runs with it.
+        return self.disk_test(debug=debug, size=size, iterations=10 if debug else 1)

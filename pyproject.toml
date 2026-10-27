@@ -8,7 +8,7 @@ version = "0.2.0"
 authors = [
     { name = "Pinkysha" }
 ]
-description = "Stresstify is a Python package designed for benchmarking and stress testing CPU, RAM, and Disk with real-time hardware telemetry and visualization."
+description = "Lightweight CPU, RAM and disk stress testing that detects hardware errors, for Windows, Linux and macOS."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.9"
@@ -21,12 +21,14 @@ classifiers = [
 ]
 dependencies = [
     "psutil>=5.9.0",
-    "numpy>=1.20.0",
     "py-cpuinfo>=9.0.0",
-    "plotext>=5.2.0,<6.0.0",
-    "matplotlib>=3.5.0",
-    "PyQt6>=6.0.0"
+    "plotext>=5.2.0,<6.0.0"
 ]
+
+[project.optional-dependencies]
+gui = ["matplotlib>=3.5.0"]       # plot windows; without it plots go to the terminal
+legacy = ["numpy>=1.20.0"]        # deprecated cpu_test()
+all = ["matplotlib>=3.5.0", "numpy>=1.20.0"]
 
 [project.urls]
 "Homepage" = "https://github.com/Pinkysha228/stresstify"

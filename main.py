@@ -278,6 +278,8 @@ def main():
         visualize=False
     )
     logger.info("Результаты CPU Hash теста:\n%s", format_dict(cpu_hash_result))
+    logger.info("CPU стабилен: %s (ошибок: %s, сбойные ядра: %s)",
+                cpu_hash_result['stable'], cpu_hash_result['errors'], cpu_hash_result['failed_cores'])
     plot_cpu_hash_analysis(cpu_hash_result)
 
     # -------------------------------------------------------------
@@ -292,6 +294,8 @@ def main():
         visualize=False
     )
     logger.info("Результаты RAM теста:\n%s", format_dict(ram_result))
+    logger.info("RAM стабильна: %s (ошибок: %s, проверено %s MB, проходов: %s)",
+                ram_result['stable'], ram_result['errors'], ram_result['allocated_mb'], ram_result['passes'])
     plot_ram_analysis(ram_result)
 
     # -------------------------------------------------------------
@@ -299,10 +303,9 @@ def main():
     # -------------------------------------------------------------
     log_section("4. ТЕСТ СКОРОСТИ ОПЕРАТИВНОЙ ПАМЯТИ (60 СЕКУНД)")
     logger.info("Замер скорости последовательного чтения/записи RAM (блоки по 128 MB)...")
-    mem_result = tester.memory_test(
+    mem_result = tester.ram_benchmark(
         size=128 * 1024 * 1024,
-        duration_sec=60,
-        visualize=False
+        duration_sec=60
     )
     logger.info("Результаты теста памяти:\n%s", format_dict(mem_result))
     plot_memory_benchmark_analysis(mem_result)
@@ -318,6 +321,7 @@ def main():
         duration_sec=60
     )
     logger.info("Результаты дискового теста:\n%s", format_dict(disk_result))
+    logger.info("Данные на диске совпали: %s", disk_result['errors'] == 0)
     plot_disk_analysis(disk_result)
 
     log_section("ТЕСТИРОВАНИЕ ЗАВЕРШЕНО")
