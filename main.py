@@ -28,7 +28,7 @@ def section(title: str):
     print(f"\n{'=' * 70}\n  {title}\n{'=' * 70}")
 
 
-def report(result: dict, title: str):
+def report(result: dict, title: str, draw: bool = True):
     s = result['summary']
     fans = ', '.join(f'{name}: {rpm:.0f}' for name, rpm in s['fans_rpm'].items())
 
@@ -49,6 +49,8 @@ def report(result: dict, title: str):
     base = os.path.join(RESULTS_DIR, result['test'])
     with open(base + '.json', 'w', encoding='utf-8') as f:
         json.dump(result, f, ensure_ascii=False, indent=1)
+    if not draw:
+        return
     plots.draw_console(result, title)
     if plots.has_matplotlib():
         print(f'[{title}]: закрой окно с графиками, чтобы продолжить...')
@@ -65,32 +67,45 @@ def main() -> int:
     print('RAM:', json.dumps(stresstify.memory_info(), indent=4))
     print('Диски:', json.dumps(stresstify.disk_info(), indent=4, ensure_ascii=False))
 
-    section(f'2. СТРЕСС-ТЕСТ CPU ({CPU_SECONDS} с)')
-    cpu = stresstify.cpu_hash_test(duration_sec=CPU_SECONDS)
-    print(f"Хешей в секунду: {cpu['hashes_per_second']:,.0f} на {len(cpu['workers'])} потоках")
-    report(cpu, 'CPU')
+    def cpu_test():
+        section(f'2. СТРЕСС-ТЕСТ CPU ({CPU_SECONDS} с)')
+        r = stresstify.cpu_hash_test(duration_sec=CPU_SECONDS)
+        print(f"Хешей в секунду: {r['hashes_per_second']:,.0f} на {len(r['workers'])} потоках")
+        return r
 
-    section(f'3. СТРЕСС-ТЕСТ RAM ({RAM_SECONDS} с, до {RAM_MAX_PERCENT}% памяти)')
-    ram = stresstify.ram_test(duration_sec=RAM_SECONDS, max_ram_percent=RAM_MAX_PERCENT)
-    print(f"Проверено {ram['allocated_mb']} МБ, проходов: {ram['passes']}, "
-          f"закреплено в RAM: {ram['locked_mb']} МБ")
-    report(ram, 'RAM')
+    def ram_test():
+        section(f'3. СТРЕСС-ТЕСТ RAM ({RAM_SECONDS} с, до {RAM_MAX_PERCENT}% памяти)')
+        r = stresstify.ram_test(duration_sec=RAM_SECONDS, max_ram_percent=RAM_MAX_PERCENT)
+        print(f"Проверено {r['allocated_mb']} МБ, проходов: {r['passes']}, "
+              f"закреплено в RAM: {r['locked_mb']} МБ")
+        return r
 
-    section(f'4. СКОРОСТЬ RAM ({BENCHMARK_SECONDS} с)')
-    bench = stresstify.ram_benchmark(duration_sec=BENCHMARK_SECONDS)
-    print(f"Запись: {bench['write_mb_s']:,.0f} МБ/с, чтение: {bench['read_mb_s']:,.0f} МБ/с")
-    report(bench, 'Скорость RAM')
+    def print_speed(r):
+        if r['runs']:
+            print(f"Запись: {r['write_mb_s']:,.0f} МБ/с, чтение: {r['read_mb_s']:,.0f} МБ/с")
+        return r
 
-    section(f'5. ТЕСТ ДИСКА ({DISK_RUNS} прогонов по {DISK_SIZE_MB} МБ)')
-    disk = stresstify.disk_test(size=DISK_SIZE_MB * 1024 * 1024, iterations=DISK_RUNS)
-    if disk['runs']:
-        print(f"Запись: {disk['write_mb_s']:,.0f} МБ/с, чтение: {disk['read_mb_s']:,.0f} МБ/с")
-    report(disk, 'Диск')
+    def ram_benchmark():
+        section(f'4. СКОРОСТЬ RAM ({BENCHMARK_SECONDS} с)')
+        return print_speed(stresstify.ram_benchmark(duration_sec=BENCHMARK_SECONDS))
+
+    def disk_test():
+        section(f'5. ТЕСТ ДИСКА ({DISK_RUNS} прогонов по {DISK_SIZE_MB} МБ)')
+        return print_speed(stresstify.disk_test(size=DISK_SIZE_MB * 1024 * 1024, iterations=DISK_RUNS))
+
+    results = []
+    for name, test in (('CPU', cpu_test), ('RAM', ram_test),
+                       ('Скорость RAM', ram_benchmark), ('Диск', disk_test)):
+        result = test()
+        results.append((name, result))
+        report(result, name, draw=not result['interrupted'])
+        if result['interrupted']:
+            print('\nПрервано, остальные тесты не запускались.')
+            break
 
     section('ГОТОВО')
-    statuses = []
-    for name, result in (('CPU', cpu), ('RAM', ram), ('Диск', disk)):
-        statuses.append(result['status'])
+    statuses = [result['status'] for _, result in results]
+    for name, result in results:
         print(f"{name}: {STATUS_TEXT[result['status']]}")
     print(f'Графики и данные: {RESULTS_DIR}')
     return 1 if 'failed' in statuses else 2 if 'inconclusive' in statuses else 0

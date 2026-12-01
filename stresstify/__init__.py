@@ -5,6 +5,8 @@ Every function only returns data: nothing is printed or drawn, and every result 
 passed straight to json.dumps(). The keys are the same on Linux, Windows and macOS;
 what the system doesn't provide is None and is listed in result['unavailable'].
 
+Ctrl+C ends the running test, which returns what it has with result['interrupted'] set.
+
 On Windows and macOS call cpu_hash_test() from an `if __name__ == '__main__':` block.
 """
 

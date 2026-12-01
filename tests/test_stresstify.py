@@ -1,4 +1,5 @@
 """Injects hardware faults and checks that stresstify notices them. No heavy load is created."""
+import _thread
 import ast
 import errno
 import json
@@ -6,8 +7,10 @@ import multiprocessing
 import os
 import pathlib
 import subprocess
+import signal
 import sys
 import textwrap
+import threading
 import time
 from types import SimpleNamespace
 
@@ -24,7 +27,7 @@ MB = 1024 * 1024
 ROOT = pathlib.Path(st.__file__).parent
 linux_only = pytest.mark.skipif(not sys.platform.startswith('linux'), reason='needs fork')
 COMMON = {'test', 'status', 'stable', 'duration_sec', 'error_count', 'errors',
-          'inconclusive_reason', 'warnings', 'summary', 'series', 'unavailable'}
+          'inconclusive_reason', 'interrupted', 'warnings', 'summary', 'series', 'unavailable'}
 
 
 def check_shape(r):
@@ -338,6 +341,130 @@ def test_disk_full_is_not_a_drive_error(disk, monkeypatch):
     monkeypatch.setattr(P, 'write_file', fails_with(errno.ENOSPC))
     with pytest.raises(OSError):
         disk()
+
+
+# ---- Ctrl+C ----
+
+@pytest.fixture
+def ctrl_c(monkeypatch):
+    def press_after(seconds):
+        timer = threading.Timer(seconds, _thread.interrupt_main)
+        timer.daemon = True
+        timer.start()
+    return press_after
+
+
+def check_interrupted(r, status='inconclusive'):
+    check_shape(r)
+    assert r['interrupted'] is True and r['status'] == status and not r['stable']
+    assert r['inconclusive_reason'] == 'interrupted by Ctrl+C'
+    assert r['duration_sec'] < 15
+
+
+def test_ctrl_c_cpu(monkeypatch):
+    real = telemetry.Telemetry.sample
+
+    def sample(self, **extra):
+        real(self, **extra)
+        raise KeyboardInterrupt
+    monkeypatch.setattr(telemetry.Telemetry, 'sample', sample)
+    r = st.cpu_hash_test(30, cores=2)
+    check_interrupted(r)
+    assert r['total_hashes'] > 0 and r['crashed_workers'] == 0
+    assert not multiprocessing.active_children()
+
+
+def test_ctrl_c_ram(ctrl_c, ram_run):
+    ctrl_c(0.5)
+    check_interrupted(ram_run(duration_sec=30))
+
+
+def test_ctrl_c_keeps_errors_already_found(ctrl_c, ram_run):
+    def flip(blocks):
+        if len(blocks) == 3:
+            blocks[1][100] ^= 4
+    ctrl_c(0.5)
+    r = ram_run(on_block=flip, duration_sec=30)
+    check_interrupted(r, 'failed')
+    assert r['error_count'] == 1
+
+
+def test_ctrl_c_unlocks_memory(ram_run, monkeypatch):
+    unlocked = []
+
+    def press(blocks):
+        monkeypatch.setattr(P, 'unlock_memory', unlocked.append)
+        if len(blocks) == 4:
+            raise KeyboardInterrupt
+    check_interrupted(ram_run(on_block=press))
+    assert len(unlocked) == 3     # the fourth was interrupted before it counted as locked
+
+
+def test_ctrl_c_while_rewriting_is_not_a_memory_error(ram_run, monkeypatch):
+    """A block left half rewritten must not be compared afterwards."""
+    real = ram.psutil.virtual_memory
+    r = None
+    for calls_before in range(1, 40, 3):
+        count = [0]
+
+        def perf_counter(real=time.perf_counter):
+            count[0] += 1
+            if count[0] == calls_before + 12:
+                raise KeyboardInterrupt
+            return real()
+        with pytest.MonkeyPatch.context() as m:
+            m.setattr(ram.time, 'perf_counter', perf_counter)
+            r = ram_run(duration_sec=30)
+        monkeypatch.setattr(ram.psutil, 'virtual_memory', real)
+        assert r['error_count'] == 0 and r['interrupted']
+
+
+def test_ctrl_c_benchmark(ctrl_c):
+    ctrl_c(0.5)
+    r = st.ram_benchmark(MB, duration_sec=30)
+    check_interrupted(r)
+    assert r['runs'] and r['write_mb_s']
+
+
+def test_ctrl_c_disk_deletes_the_file(ctrl_c, disk):
+    ctrl_c(0.5)
+    r = disk(duration_sec=30)      # the fixture checks that the file is gone
+    check_interrupted(r)
+    assert r['error_count'] == 0
+
+
+def test_ctrl_c_in_the_middle_of_a_sample(system):
+    system.fans = {'a': 1}
+    t = telemetry.Telemetry()
+    t.sample()
+    t.sample()
+    t.series['time_s'].append(9)
+    t.series['cpu_load_percent'].append(9)
+    s = t.finish()['series']
+    assert {len(c) for c in [*(v for k, v in s.items() if k != 'fans_rpm'), s['fans_rpm']['a']]} == {2}
+
+
+def test_not_interrupted(disk):
+    assert disk()['interrupted'] is False
+
+
+@linux_only
+def test_ctrl_c_from_a_terminal(tmp_path):
+    """A terminal sends SIGINT to the workers too, and they must not die or print anything."""
+    code = 'import json, stresstify; print("go", flush=True); ' \
+           'print(json.dumps(stresstify.cpu_hash_test(60, cores=2)))'
+    p = subprocess.Popen([sys.executable, '-c', code], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, start_new_session=True,
+                         env={**os.environ, 'PYTHONPATH': str(ROOT.parent)})
+    assert p.stdout.readline() == 'go\n'
+    time.sleep(1.5)
+    os.killpg(p.pid, signal.SIGINT)
+    out, err = p.communicate(timeout=20)
+    r = json.loads(out)
+    assert err == '' and p.returncode == 0
+    assert r['interrupted'] and r['status'] == 'inconclusive' and r['crashed_workers'] == 0
+    with pytest.raises(ProcessLookupError):     # nothing is left running
+        os.killpg(p.pid, 0)
 
 
 # ---- Platforms and sensors ----

@@ -109,17 +109,21 @@ def cpu_hash_test(duration_sec: float = 60, cores: Optional[int] = None,
         go.set()
         done = 0
         start = time.perf_counter()
-        while True:
-            left = duration_sec - (time.perf_counter() - start)
-            if left <= 0 or not all(p.is_alive() for p in procs):
-                break
-            time.sleep(min(1.0, left))
-            # A leftover fraction of a second is too short to measure anything.
-            if telemetry.age() >= 0.2:
-                now = sum(batches)
-                rate = (now - done) * _ROUNDS / telemetry.age()
-                done = now
-                telemetry.sample(hashes_per_second=round(rate, 2))
+        interrupted = False
+        try:
+            while True:
+                left = duration_sec - (time.perf_counter() - start)
+                if left <= 0 or not all(p.is_alive() for p in procs):
+                    break
+                time.sleep(min(1.0, left))
+                # A leftover fraction of a second is too short to measure anything.
+                if telemetry.age() >= 0.2:
+                    now = sum(batches)
+                    rate = (now - done) * _ROUNDS / telemetry.age()
+                    done = now
+                    telemetry.sample(hashes_per_second=round(rate, 2))
+        except KeyboardInterrupt:
+            interrupted = True
         measured = time.perf_counter() - start
         total_hashes = sum(batches) * _ROUNDS
     finally:
@@ -146,7 +150,7 @@ def cpu_hash_test(duration_sec: float = 60, cores: Optional[int] = None,
         'cpu_hash_test', measured, sum(errors) + crashed,
         [d for d in details if d['errors'] or d['crashed']],
         f'{idle} of {workers} workers checked nothing' if idle else None,
-        warnings, telemetry,
+        warnings, telemetry, interrupted,
         hash_algorithm=hash_algo,
         workers=details,
         failed_cores=[d['core'] for d in details

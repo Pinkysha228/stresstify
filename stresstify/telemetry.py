@@ -87,6 +87,11 @@ class Telemetry:
         return round(min(100.0, max(0, *deltas) / passed / 10), 2)
 
     def finish(self) -> Dict[str, Any]:
+        # Ctrl+C in the middle of sample() leaves some columns one value longer: drop it.
+        columns = [*self.series.values(), *self.fans.values()]
+        count = min(len(c) for c in columns)
+        for column in columns:
+            del column[count:]
         if not self.series['time_s']:
             self.sample()
         s = self.series

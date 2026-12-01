@@ -38,40 +38,44 @@ def disk_test(size: int = 128 * MB, iterations: int = 10, duration_sec: Optional
         in_memory = platform.is_memory_fs(filename)
         telemetry = Telemetry()
         start = time.perf_counter()
-        while (run < iterations) if duration_sec is None else (time.perf_counter() - start < duration_sec):
-            run += 1
-            # New data every run: if a write is lost, the stale data won't match.
-            data = os.urandom(size)
-            stage = 'write'
-            try:
-                t = time.perf_counter()
-                platform.write_file(filename, data)
-                write_time = max(time.perf_counter() - t, 1e-9)
+        interrupted = False
+        try:
+            while (run < iterations) if duration_sec is None else (time.perf_counter() - start < duration_sec):
+                run += 1
+                # New data every run: if a write is lost, the stale data won't match.
+                data = os.urandom(size)
+                stage = 'write'
+                try:
+                    t = time.perf_counter()
+                    platform.write_file(filename, data)
+                    write_time = max(time.perf_counter() - t, 1e-9)
 
-                stage = 'read'
-                t = time.perf_counter()
-                read, bypassed = platform.read_file(filename, buf)
-                read_time = max(time.perf_counter() - t, 1e-9)
-            except OSError as exc:
-                if not platform.is_drive_error(exc):
-                    raise
-                errors.append({'run': run, 'stage': stage, 'error': str(exc)})
-                io_failures_in_a_row += 1
-                if io_failures_in_a_row >= 3:
-                    break
-                continue
-            io_failures_in_a_row = 0
-            cache_bypassed = bypassed and cache_bypassed is not False
+                    stage = 'read'
+                    t = time.perf_counter()
+                    read, bypassed = platform.read_file(filename, buf)
+                    read_time = max(time.perf_counter() - t, 1e-9)
+                except OSError as exc:
+                    if not platform.is_drive_error(exc):
+                        raise
+                    errors.append({'run': run, 'stage': stage, 'error': str(exc)})
+                    io_failures_in_a_row += 1
+                    if io_failures_in_a_row >= 3:
+                        break
+                    continue
+                io_failures_in_a_row = 0
+                cache_bypassed = bypassed and cache_bypassed is not False
 
-            if read != size or buf != data:
-                errors.append({'run': run, 'stage': 'compare', 'error': 'data mismatch'})
-            runs.append({'run': run,
-                         'write_mb_s': round(size / MB / write_time, 2),
-                         'read_mb_s': round(size / MB / read_time, 2),
-                         'write_time_s': round(write_time, 4),
-                         'read_time_s': round(read_time, 4)})
-            if telemetry.age() >= 0.5:
-                telemetry.sample()
+                if read != size or buf != data:
+                    errors.append({'run': run, 'stage': 'compare', 'error': 'data mismatch'})
+                runs.append({'run': run,
+                             'write_mb_s': round(size / MB / write_time, 2),
+                             'read_mb_s': round(size / MB / read_time, 2),
+                             'write_time_s': round(write_time, 4),
+                             'read_time_s': round(read_time, 4)})
+                if telemetry.age() >= 0.5:
+                    telemetry.sample()
+        except KeyboardInterrupt:
+            interrupted = True
         duration = time.perf_counter() - start
     finally:
         try:
@@ -90,7 +94,7 @@ def disk_test(size: int = 128 * MB, iterations: int = 10, duration_sec: Optional
     elif cache_bypassed is False:
         warnings.append("reads may have come from the OS cache instead of the drive")
     return make_result(
-        'disk_test', duration, len(errors), errors, reason, warnings, telemetry,
+        'disk_test', duration, len(errors), errors, reason, warnings, telemetry, interrupted,
         write_mb_s=mean(r['write_mb_s'] for r in runs),
         read_mb_s=mean(r['read_mb_s'] for r in runs),
         read_cache_bypassed=cache_bypassed,

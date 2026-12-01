@@ -15,9 +15,13 @@ def check_duration(duration_sec: float):
 
 
 def make_result(test: str, duration: float, error_count: int, errors: List[Dict[str, Any]],
-                reason: Optional[str], warnings: List[str], telemetry, **extra) -> Dict[str, Any]:
+                reason: Optional[str], warnings: List[str], telemetry, interrupted: bool,
+                **extra) -> Dict[str, Any]:
     """The part of a result all tests share. 'failed' means errors were found,
-    'inconclusive' that the test couldn't check what it promises."""
+    'inconclusive' that the test couldn't check what it promises. An interrupted test
+    keeps the errors it found, but never passes."""
+    if interrupted:
+        reason = 'interrupted by Ctrl+C'
     status = 'failed' if error_count else 'inconclusive' if reason else 'passed'
     data = telemetry.finish()
     return {
@@ -28,6 +32,7 @@ def make_result(test: str, duration: float, error_count: int, errors: List[Dict[
         'error_count': error_count,
         'errors': errors,
         'inconclusive_reason': reason,
+        'interrupted': interrupted,
         'warnings': warnings,
         **extra,
         **data,

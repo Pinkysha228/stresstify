@@ -89,6 +89,7 @@ def ram_test(size_mb: float = 8, duration_sec: float = 30,
         memoryview(blocks[index])[:] = pattern(index)
         processed += block_size
 
+    interrupted = False
     try:
         try:
             # 1. Fill memory, alternating patterns between neighbouring blocks.
@@ -129,6 +130,8 @@ def ram_test(size_mb: float = 8, duration_sec: float = 30,
         if blocks:
             passes += 1
         check_swap()
+    except KeyboardInterrupt:
+        interrupted = True
     finally:
         for block in blocks[:locked]:
             platform.unlock_memory(block)
@@ -149,7 +152,7 @@ def ram_test(size_mb: float = 8, duration_sec: float = 30,
         warnings.append("not all tested memory is locked in RAM and this system doesn't report "
                         "swapping, so part of the test may have run in swap")
     return make_result(
-        'ram_test', duration, error_count, errors, reason, warnings, telemetry,
+        'ram_test', duration, error_count, errors, reason, warnings, telemetry, interrupted,
         allocated_mb=round(block_count * block_size / MB, 2),
         locked_mb=round(locked * block_size / MB, 2),
         swapped_mb=None if swap_before is None else round(swapped / MB, 2),
@@ -176,24 +179,29 @@ def ram_benchmark(size: int = 128 * MB, iterations: int = 5,
     runs: List[Dict[str, Any]] = []
     telemetry = Telemetry()
     start = time.perf_counter()
-    while (len(runs) < iterations) if duration_sec is None else (time.perf_counter() - start < duration_sec):
-        t = time.perf_counter()
-        ctypes.memset(address, len(runs) % 255 + 1, size)
-        write_time = max(time.perf_counter() - t, 1e-9)
+    interrupted = False
+    try:
+        while (len(runs) < iterations) if duration_sec is None else (time.perf_counter() - start < duration_sec):
+            t = time.perf_counter()
+            ctypes.memset(address, len(runs) % 255 + 1, size)
+            write_time = max(time.perf_counter() - t, 1e-9)
 
-        t = time.perf_counter()
-        buf.find(b'\x00')   # never matches, so it scans the whole buffer
-        read_time = max(time.perf_counter() - t, 1e-9)
+            t = time.perf_counter()
+            buf.find(b'\x00')   # never matches, so it scans the whole buffer
+            read_time = max(time.perf_counter() - t, 1e-9)
 
-        runs.append({'run': len(runs) + 1, 'write_mb_s': round(size / MB / write_time, 2),
-                     'read_mb_s': round(size / MB / read_time, 2)})
-        if telemetry.age() >= 0.5:   # sensors read dozens of times a second give only noise
-            telemetry.sample()
+            runs.append({'run': len(runs) + 1, 'write_mb_s': round(size / MB / write_time, 2),
+                         'read_mb_s': round(size / MB / read_time, 2)})
+            if telemetry.age() >= 0.5:   # sensors read dozens of times a second give only noise
+                telemetry.sample()
+    except KeyboardInterrupt:
+        interrupted = True
 
     duration = time.perf_counter() - start
     del view, buf
     return make_result(
         'ram_benchmark', duration, 0, [], None if runs else 'no runs were made', [], telemetry,
+        interrupted,
         write_mb_s=mean(r['write_mb_s'] for r in runs),
         read_mb_s=mean(r['read_mb_s'] for r in runs),
         runs=runs,

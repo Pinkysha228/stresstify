@@ -43,10 +43,13 @@ Every test returns a dict with:
 | `inconclusive_reason` | why, or `None`; set even if errors were found too |
 | `error_count`, `errors` | how many errors, and their details (RAM keeps the first 10) |
 | `warnings` | what limits the test on this system, as text |
+| `interrupted` | `True` if the test was ended by Ctrl+C |
 | `duration_sec` | real duration |
 | `summary` | averages: load, frequency, temperature (and its maximum), throttling, power, fans |
 | `series` | all samples as columns of equal length, by `time_s` |
 | `unavailable` | metrics this system doesn't provide; they are `None` in `series` |
+
+**Ctrl+C** during a test doesn't raise `KeyboardInterrupt`: the test stops and returns what it has. Its status is `'failed'` if errors were already found, otherwise `'inconclusive'`. If you run several tests in a row, check `interrupted` to stop. During preparation and cleanup (starting workers, or a second Ctrl+C) `KeyboardInterrupt` is raised as usual.
 
 `series` has `time_s`, `cpu_load_percent`, `cpu_load_per_core`, `cpu_freq_mhz`, `cpu_freq_per_core`, `cpu_temp_c`, `cpu_temp_max_c`, `drive_temp_c`, `throttled_percent`, `cpu_power_w`, `ram_percent` and `fans_rpm` (a dict of columns by fan name).
 
