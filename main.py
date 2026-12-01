@@ -47,11 +47,36 @@ def show(data: dict, title: str, x_label: str, y_label: str, filename: str):
                     save_path=os.path.join(RESULTS_DIR, filename))
 
 
-def verdict(name: str, stable: bool, errors: int):
-    if stable:
+def show_metrics(result: dict, title: str, filename: str, x_label: str = 'Время (с)'):
+    """Рисует все метрики теста: сначала в консоли, потом одним окном (и в PNG)."""
+    stresstify.plot_metrics(result, title=title, plot_type='console', x_label=x_label)
+    if not HAS_MATPLOTLIB:
+        return
+    print(f'[{title}]: закрой окно с графиками, чтобы продолжить...')
+    stresstify.plot_metrics(result, title=title, plot_type='window', x_label=x_label,
+                            save_path=os.path.join(RESULTS_DIR, filename))
+
+
+STATUS_TEXT = {'passed': 'стабильно', 'failed': 'ОШИБКИ', 'inconclusive': 'НЕ ПРОВЕРЕНО'}
+
+
+def verdict(name: str, result: dict, errors: int):
+    if result['status'] == 'passed':
         print(f'>>> {name}: СТАБИЛЬНО, ошибок нет')
+    elif result['status'] == 'inconclusive':
+        print(f">>> {name}: НЕ ПРОВЕРЕНО ({result['inconclusive_reason']})")
     else:
         print(f'>>> {name}: НАЙДЕНЫ ОШИБКИ ({errors})')
+
+
+def print_sensors(result: dict):
+    fans = ', '.join(f'{name}: {rpm:.0f}' for name, rpm in result['average_fan_rpm'].items())
+    power = result['average_power_w']
+    throttled = result['average_throttled_percent']
+    print(f"Макс. температура: {result['max_temperature']} °C")
+    print(f"Вентиляторы (об/мин, в среднем): {fans or 'нет датчиков'}")
+    print(f"Мощность CPU: {'нет доступа (нужен root)' if power is None else f'{power} Вт'}")
+    print(f"Троттлинг: {'нет данных' if throttled is None else f'{throttled}% времени'}")
 
 
 def main():
@@ -76,13 +101,10 @@ def main():
     print(f"Ошибки по ядрам: {cpu['errors_per_core']}")
     if cpu['failed_cores']:
         print(f"Сбойные ядра: {cpu['failed_cores']}")
-    verdict('CPU', cpu['stable'], cpu['errors'] + cpu['crashed_workers'])
+    verdict('CPU', cpu, cpu['errors'] + cpu['crashed_workers'])
 
-    show(cpu['cpu_load_dict'], 'Нагрузка CPU', 'Время (с)', 'Нагрузка (%)', 'cpu_load.png')
-    show(cpu['hash_rate_dict'], 'Скорость хеширования (падение = троттлинг)', 'Время (с)', 'Хешей/с',
-         'cpu_hash_rate.png')
-    show(cpu['cpu_freq_dict'], 'Частота CPU', 'Время (с)', 'МГц', 'cpu_freq.png')
-    show(cpu['temperature_dict'], 'Температура CPU', 'Время (с)', '°C', 'cpu_temp.png')
+    print_sensors(cpu)
+    show_metrics(cpu, 'Стресс-тест CPU', 'cpu_metrics.png')
 
     # ------------------------------------------------------------------
     section(f'3. СТРЕСС-ТЕСТ RAM ({RAM_SECONDS} с, до {RAM_MAX_PERCENT}% памяти)')
@@ -90,12 +112,10 @@ def main():
     print(f"Проверено {ram['allocated_mb']} МБ, полных проходов: {ram['passes']}")
     if ram['error_details']:
         print('Ошибки:', ram['error_details'])
-    verdict('RAM', ram['stable'], ram['errors'])
+    verdict('RAM', ram, ram['errors'])
 
-    ram_percent = {t: float(v.rstrip('%')) for t, v in ram['ram_used'].items()}
-    show(ram_percent, 'Занятость RAM', 'Время (с)', 'RAM (%)', 'ram_usage.png')
-    show(ram['cpu_load_dict'], 'Нагрузка CPU во время теста RAM', 'Время (с)', 'Нагрузка (%)',
-         'ram_cpu_load.png')
+    print_sensors(ram)
+    show_metrics(ram, 'Стресс-тест RAM', 'ram_metrics.png')
 
     # ------------------------------------------------------------------
     section(f'4. СКОРОСТЬ RAM ({BENCHMARK_SECONDS} с)')
@@ -103,8 +123,7 @@ def main():
     print(f"Запись: {bench['average_write_speed_mb']:,.0f} МБ/с, "
           f"чтение: {bench['average_read_speed_mb']:,.0f} МБ/с")
 
-    show(bench['write_speed_dict'], 'Скорость записи RAM', 'Итерация', 'МБ/с', 'ram_write.png')
-    show(bench['read_speed_dict'], 'Скорость чтения RAM', 'Итерация', 'МБ/с', 'ram_read.png')
+    show_metrics(bench, 'Скорость RAM', 'ram_benchmark.png', 'Итерация')
 
     # ------------------------------------------------------------------
     section(f'5. ТЕСТ ДИСКА ({DISK_RUNS} прогонов по {DISK_SIZE_MB} МБ)')
@@ -113,10 +132,11 @@ def main():
           f"чтение: {disk['average_read_speed_mb']:,.0f} МБ/с")
     if not disk['read_cache_bypassed']:
         print('(на этой системе скорость чтения может быть завышена кешем ОС)')
-    verdict('Диск', disk['errors'] == 0, disk['errors'])
+    if disk['error_details']:
+        print('Ошибки:', disk['error_details'])
+    verdict('Диск', disk, disk['errors'])
 
-    show(disk['write_dict'], 'Скорость записи диска', 'Прогон', 'МБ/с', 'disk_write.png')
-    show(disk['read_dict'], 'Скорость чтения диска', 'Прогон', 'МБ/с', 'disk_read.png')
+    show_metrics(disk, 'Тест диска', 'disk_metrics.png', 'Прогон')
 
     # ------------------------------------------------------------------
     section('6. СТАРЫЕ МЕТОДЫ (из 0.1.x)')
@@ -139,9 +159,9 @@ def main():
 
     # ------------------------------------------------------------------
     section('ГОТОВО')
-    print(f'CPU:  {"стабильно" if cpu["stable"] else "ОШИБКИ"}')
-    print(f'RAM:  {"стабильно" if ram["stable"] else "ОШИБКИ"}')
-    print(f'Диск: {"данные целы" if disk["errors"] == 0 else "ДАННЫЕ НЕ СОВПАЛИ"}')
+    print(f'CPU:  {STATUS_TEXT[cpu["status"]]}')
+    print(f'RAM:  {STATUS_TEXT[ram["status"]]}')
+    print(f'Диск: {STATUS_TEXT[disk["status"]]}')
     print(f'Графики сохранены в: {RESULTS_DIR}')
 
 
