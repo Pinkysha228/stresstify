@@ -50,8 +50,12 @@ def memory_info() -> Dict[str, Any]:
 
 def disk_info() -> Dict[str, Dict[str, Any]]:
     """Size and usage by mountpoint, skipping partitions that can't be read."""
-    result = {}
-    for partition in psutil.disk_partitions():
+    result: Dict[str, Dict[str, Any]] = {}
+    try:
+        partitions = psutil.disk_partitions()
+    except OSError:   # Windows: one unusual volume can fail the whole listing
+        return result
+    for partition in partitions:
         try:
             usage = psutil.disk_usage(partition.mountpoint)
         except OSError:   # e.g. an empty CD drive on Windows

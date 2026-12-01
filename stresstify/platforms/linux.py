@@ -25,7 +25,7 @@ class LinuxPlatform(PosixPlatform):
     def __init__(self):
         # Power of the whole package. Recent kernels let only root read it.
         self._rapl = [p for p in sorted(glob.glob('/sys/class/powercap/intel-rapl:*/energy_uj'))
-                      if p.split('/')[4].count(':') == 1 and _read_int(p) is not None]
+                      if os.path.basename(os.path.dirname(p)).count(':') == 1 and _read_int(p) is not None]
         self._throttle = glob.glob(
             '/sys/devices/system/cpu/cpu[0-9]*/thermal_throttle/package_throttle_total_time_ms')
 

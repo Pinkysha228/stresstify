@@ -63,6 +63,15 @@ def test_info_is_json():
                 st.get_cpu_temperature(), st.get_fan_speeds()], allow_nan=False)
 
 
+def test_disk_info_survives_a_failed_listing(monkeypatch):
+    from stresstify import info
+
+    def fail():
+        raise OSError(122, 'buffer too small')
+    monkeypatch.setattr(info.psutil, 'disk_partitions', fail)
+    assert st.disk_info() == {}
+
+
 # ---- CPU ----
 
 @pytest.mark.parametrize('method', ['native', 'spawn'])
@@ -101,8 +110,8 @@ def test_cpu_crash_ends_the_test(monkeypatch):
 @linux_only
 def test_cpu_idle_worker(monkeypatch):
     def idle(*args):
-        args[7][args[0]] = cpu._READY
-        args[6].wait()
+        args[6][args[0]] = cpu._READY
+        args[5].wait()
     monkeypatch.setattr(cpu, '_hash_worker', idle)
     assert st.cpu_hash_test(0.3, cores=1)['status'] == 'inconclusive'
 
@@ -123,7 +132,8 @@ def test_cpu_missing_main_guard_is_not_a_hardware_failure(tmp_path):
         stresstify.cpu_hash_test(1, cores=1)
     '''))
     r = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=60,
-                       env={**os.environ, 'PYTHONPATH': str(ROOT.parent)})
+                       env={**os.environ, 'PYTHONPATH': os.pathsep.join(
+                           filter(None, [str(ROOT.parent), os.environ.get('PYTHONPATH')]))})
     assert r.returncode and 'could not start' in r.stderr
 
 
@@ -352,6 +362,58 @@ def test_windows_drive_errors():
     assert not p.is_drive_error(exc)
     exc.winerror = 23
     assert p.is_drive_error(exc)
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='needs Windows')
+def test_windows_read_really_is_unbuffered(tmp_path, monkeypatch):
+    """Fails if read_file() quietly falls back to a normal read, or leaks its handle."""
+    path = tmp_path / 'f.bin'
+    data = os.urandom(5 * MB + 7)
+    P.write_file(str(path), data)
+    k, flags = P._api(), []
+
+    class Spy:
+        def __getattr__(self, name):
+            return getattr(k, name)
+
+        def CreateFileW(self, *args):
+            flags.append(args[5])
+            return k.CreateFileW(*args)
+    monkeypatch.setattr(P, '_kernel32', Spy())
+    buf = bytearray(len(data))
+    assert P.read_file(str(path), buf) == (len(data), True)
+    assert buf == data and flags[0] & 0x20000000
+    path.unlink()
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='needs Windows')
+def test_windows_locks_more_than_the_default_quota():
+    blocks = [bytearray(8 * MB) for _ in range(16)]
+    assert all([P.lock_memory(b) for b in blocks])
+    for b in blocks:
+        P.unlock_memory(b)
+    assert P._locked == 0
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='needs Windows')
+def test_windows_read_error_is_a_drive_error(tmp_path, monkeypatch):
+    import ctypes
+    path = tmp_path / 'f.bin'
+    P.write_file(str(path), bytes(4096))
+    k = P._api()
+
+    class Broken:
+        def __getattr__(self, name):
+            return getattr(k, name)
+
+        def ReadFile(self, *args):
+            ctypes.set_last_error(23)     # CRC error
+            return 0
+    monkeypatch.setattr(P, '_kernel32', Broken())
+    with pytest.raises(OSError) as e:
+        P.read_file(str(path), bytearray(4096))
+    assert P.is_drive_error(e.value)
+    path.unlink()
 
 
 class FakeSystem(platforms.Platform):

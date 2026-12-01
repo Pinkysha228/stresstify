@@ -12,6 +12,8 @@ from .telemetry import Telemetry
 _BLOCK_SIZE = 64 * 1024
 _ROUNDS = 64                 # chained hashes per batch, 4 MiB of data
 _START_TIMEOUT = 60
+_START_ERROR = ("the worker processes could not start. On Windows and macOS cpu_hash_test() "
+                "must be called from an `if __name__ == '__main__':` block")
 
 _READY, _PINNED = 1, 2       # worker states, 0 = still starting
 
@@ -27,9 +29,16 @@ def _hash_chain(algo: str, block: bytes, rounds: int) -> bytes:
     return digest
 
 
-def _hash_worker(index: int, core: Optional[int], algo: str, block: bytes, expected: bytes,
+def _make_block() -> bytes:
+    return hashlib.shake_256(SEED).digest(_BLOCK_SIZE)
+
+
+def _hash_worker(index: int, core: Optional[int], algo: str, expected: bytes,
                  go, stop, states, batches, errors):
     signal.signal(signal.SIGINT, signal.SIG_IGN)   # Ctrl+C is the parent's business
+    # Built here, not passed as an argument: if a worker dies while starting, a parent
+    # writing 64 KiB into its pipe hangs forever on Windows.
+    block = _make_block()
     parent = multiprocessing.parent_process()
     pinned = core is not None and platforms.current.pin_to_core(core)
     states[index] = _PINNED if pinned else _READY
@@ -47,9 +56,7 @@ def _wait_until_ready(procs, states):
     while not all(states):
         dead = any(not p.is_alive() and not state for p, state in zip(procs, states))
         if dead or time.monotonic() > deadline:
-            raise RuntimeError(
-                "the worker processes could not start. On Windows and macOS cpu_hash_test() "
-                "must be called from an `if __name__ == '__main__':` block")
+            raise RuntimeError(_START_ERROR)
         time.sleep(0.01)
 
 
@@ -75,8 +82,7 @@ def cpu_hash_test(duration_sec: float = 60, cores: Optional[int] = None,
     usable = platform.usable_cores()
     workers = cores or len(usable)
     pin = workers <= len(usable)
-    block = hashlib.shake_256(SEED).digest(_BLOCK_SIZE)
-    expected = _hash_chain(hash_algo, block, _ROUNDS)
+    expected = _hash_chain(hash_algo, _make_block(), _ROUNDS)
 
     ctx = platform.mp_context()
     go, stop = ctx.Event(), ctx.Event()
@@ -85,14 +91,17 @@ def cpu_hash_test(duration_sec: float = 60, cores: Optional[int] = None,
     errors = ctx.Array('Q', workers, lock=False)
     procs = [
         ctx.Process(target=_hash_worker, daemon=True,
-                    args=(i, usable[i] if pin else None, hash_algo, block, expected,
+                    args=(i, usable[i] if pin else None, hash_algo, expected,
                           go, stop, states, batches, errors))
         for i in range(workers)
     ]
     started = []
     try:
         for p in procs:
-            p.start()
+            try:
+                p.start()
+            except BrokenPipeError:   # the worker died before reading its arguments
+                raise RuntimeError(_START_ERROR) from None
             started.append(p)
         _wait_until_ready(procs, states)
 
