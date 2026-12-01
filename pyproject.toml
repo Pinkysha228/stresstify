@@ -21,19 +21,16 @@ classifiers = [
 ]
 dependencies = [
     "psutil>=5.9.0",
-    "py-cpuinfo>=9.0.0",
-    "plotext>=5.2.0,<6.0.0"
+    "py-cpuinfo>=9.0.0"
 ]
 
 [project.optional-dependencies]
-gui = ["matplotlib>=3.5.0"]       # plot windows; without it plots go to the terminal
-legacy = ["numpy>=1.20.0"]        # deprecated cpu_test()
+plots = ["matplotlib>=3.5.0", "plotext>=5.2.0,<6.0.0"]   # for main.py and examples/plots.py
 test = ["pytest>=7.0"]
-all = ["matplotlib>=3.5.0", "numpy>=1.20.0"]
 
 [project.urls]
 "Homepage" = "https://github.com/Pinkysha228/stresstify"
 "Bug Tracker" = "https://github.com/Pinkysha228/stresstify/issues"
 
 [tool.setuptools]
-py-modules = ["stresstify"]
+packages = ["stresstify", "stresstify.platforms"]

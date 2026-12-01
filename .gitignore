@@ -10,3 +10,5 @@ build/
 *.log
 logs/
 testfile.bin
+
+results/

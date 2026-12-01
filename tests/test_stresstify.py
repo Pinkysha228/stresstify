@@ -1,112 +1,196 @@
-"""Injects hardware faults and checks that stresstify notices them. No real load is created."""
+"""Injects hardware faults and checks that stresstify notices them. No heavy load is created."""
+import ast
 import errno
+import json
+import multiprocessing
 import os
+import pathlib
+import subprocess
 import sys
+import textwrap
 import time
-import warnings
 from types import SimpleNamespace
 
 import pytest
 
 import stresstify as st
+from stresstify import cpu, platforms, ram, telemetry
+from stresstify.platforms.linux import LinuxPlatform
+from stresstify.platforms.macos import MacPlatform
+from stresstify.platforms.windows import WindowsPlatform
 
-T = st.StressTest(debug=True)
+P = platforms.current
+MB = 1024 * 1024
+ROOT = pathlib.Path(st.__file__).parent
 linux_only = pytest.mark.skipif(not sys.platform.startswith('linux'), reason='needs fork')
+COMMON = {'test', 'status', 'stable', 'duration_sec', 'error_count', 'errors',
+          'inconclusive_reason', 'warnings', 'summary', 'series', 'unavailable'}
+
+
+def check_shape(r):
+    json.dumps(r, allow_nan=False)
+    assert COMMON <= set(r)
+    count = len(r['series']['time_s'])
+    assert count
+    for name, column in r['series'].items():
+        for c in (column.values() if name == 'fans_rpm' else [column]):
+            assert len(c) == count, name
+    assert set(telemetry.FIELDS) <= set(r['series'])
+
+
+# ---- Only returns data ----
+
+def test_module_never_prints_warns_or_draws():
+    for path in ROOT.rglob('*.py'):
+        for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                assert node.func.id != 'print', path
+            names = [a.name for a in node.names] if isinstance(node, ast.Import) else \
+                [node.module] if isinstance(node, ast.ImportFrom) else []
+            assert not {'warnings', 'logging', 'matplotlib', 'plotext', 'numpy'} & set(names), path
+
+
+def test_nothing_reaches_the_terminal(capfd, tmp_path):
+    results = [st.cpu_hash_test(1, cores=1), st.ram_benchmark(MB, 2), st.disk_test(MB, 2, path=str(tmp_path))]
+    out = capfd.readouterr()
+    assert out.out == '' and out.err == ''
+    for r in results:
+        check_shape(r)
+
+
+def test_info_is_json():
+    json.dumps([st.cpu_info(), st.memory_info(), st.disk_info(),
+                st.get_cpu_temperature(), st.get_fan_speeds()], allow_nan=False)
 
 
 # ---- CPU ----
 
-@linux_only
-def test_cpu_ok():
-    r = T.cpu_hash_test(duration_sec=1, cores=1)
-    assert r['status'] == 'passed' and r['stable']
-    assert all(v > 0 for v in r['hash_rate_dict'].values())
+@pytest.mark.parametrize('method', ['native', 'spawn'])
+def test_cpu_ok(monkeypatch, method):
+    if method == 'spawn':     # what Windows and macOS use
+        monkeypatch.setattr(P, 'mp_context', lambda: multiprocessing.get_context('spawn'))
+    r = st.cpu_hash_test(1.5, cores=2)
+    assert r['status'] == 'passed' and r['total_hashes'] > 0
+    assert len(r['series']['time_s']) == 2 and all(v > 0 for v in r['series']['hashes_per_second'])
+    check_shape(r)
 
 
 @linux_only
-def test_cpu_wrong_digest():
-    real, parent = st._hash_chain, os.getpid()
+def test_cpu_wrong_digest(monkeypatch):
+    real, parent = cpu._hash_chain, os.getpid()
 
     def faulty(*args):
         digest = real(*args)
         return digest if os.getpid() == parent else b'\0' + digest[1:]
-    with pytest.MonkeyPatch.context() as m:
-        m.setattr(st, '_hash_chain', faulty)
-        r = T.cpu_hash_test(duration_sec=1, cores=1)
-    assert r['status'] == 'failed' and r['errors'] > 0 and r['failed_cores']
+    monkeypatch.setattr(cpu, '_hash_chain', faulty)
+    r = st.cpu_hash_test(0.5, cores=1)
+    assert r['status'] == 'failed' and r['error_count'] > 0 and r['failed_cores']
 
 
 @linux_only
-def test_cpu_crashed_worker(monkeypatch):
-    monkeypatch.setattr(st, '_hash_worker', lambda *a: os._exit(1))
-    r = T.cpu_hash_test(duration_sec=1, cores=1)
-    assert r['status'] == 'failed' and r['crashed_workers'] == 1
+def test_cpu_crash_ends_the_test(monkeypatch):
+    real, parent = cpu._hash_chain, os.getpid()
+    monkeypatch.setattr(cpu, '_hash_chain',
+                        lambda *a: real(*a) if os.getpid() == parent else os._exit(1))
+    start = time.monotonic()
+    r = st.cpu_hash_test(30, cores=2)
+    assert r['status'] == 'failed' and r['crashed_workers'] >= 1
+    assert time.monotonic() - start < 10
 
 
 @linux_only
 def test_cpu_idle_worker(monkeypatch):
-    monkeypatch.setattr(st, '_hash_worker', lambda *a: a[5].wait())
-    r = T.cpu_hash_test(duration_sec=1, cores=1)
-    assert r['status'] == 'inconclusive' and not r['stable']
+    def idle(*args):
+        args[7][args[0]] = cpu._READY
+        args[6].wait()
+    monkeypatch.setattr(cpu, '_hash_worker', idle)
+    assert st.cpu_hash_test(0.3, cores=1)['status'] == 'inconclusive'
+
+
+@linux_only
+def test_cpu_unpinned_worker_blames_no_core(monkeypatch):
+    monkeypatch.setattr(P, 'pin_to_core', lambda core: False)
+    r = st.cpu_hash_test(0.3, cores=1)
+    assert r['workers'][0]['core'] is None and r['warnings']
+
+
+def test_cpu_missing_main_guard_is_not_a_hardware_failure(tmp_path):
+    script = tmp_path / 'noguard.py'
+    script.write_text(textwrap.dedent('''
+        import multiprocessing, stresstify
+        from stresstify import platforms
+        platforms.current.mp_context = lambda: multiprocessing.get_context('spawn')
+        stresstify.cpu_hash_test(1, cores=1)
+    '''))
+    r = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=60,
+                       env={**os.environ, 'PYTHONPATH': str(ROOT.parent)})
+    assert r.returncode and 'could not start' in r.stderr
+
+
+@pytest.mark.parametrize('kw', [{'cores': 0}, {'cores': -1}, {'hash_algo': 'nope'},
+                                {'hash_algo': 'shake_256'}, {'duration_sec': -1}])
+def test_cpu_bad_arguments(kw):
+    with pytest.raises(ValueError):
+        st.cpu_hash_test(**{'duration_sec': 1, **kw})
 
 
 # ---- RAM ----
 
 @pytest.fixture
-def ram(monkeypatch):
+def ram_run(monkeypatch):
     """ram_test() that gets exactly `count` blocks of 64 KiB; `on_block` sees each of them."""
     def run(count=6, on_block=lambda blocks: None, duration_sec=0.2):
         blocks = []
-        real_vm = st.psutil.virtual_memory()
+        total = ram.psutil.virtual_memory().total
 
-        def vm():
-            return SimpleNamespace(total=real_vm.total, percent=99 if len(blocks) >= count else 1)
+        def lock(block):
+            blocks.append(block)
+            on_block(blocks)
+            return True
 
-        def lock(block, unlock=False):
-            if not unlock:
-                blocks.append(block)
-                on_block(blocks)
-            return not unlock
-        monkeypatch.setattr(st.psutil, 'virtual_memory', vm)
-        monkeypatch.setattr(st, '_lock_memory', lock)
-        return T.ram_test(size_mb=1 / 16, duration_sec=duration_sec)
+        monkeypatch.setattr(ram.psutil, 'virtual_memory', lambda: SimpleNamespace(
+            total=total, percent=99 if len(blocks) >= count else 1))
+        monkeypatch.setattr(P, 'lock_memory', lock)
+        monkeypatch.setattr(P, 'unlock_memory', lambda block: None)
+        r = st.ram_test(size_mb=1 / 16, duration_sec=duration_sec)
+        check_shape(r)
+        return r
     return run
 
 
-def test_ram_ok(ram):
-    r = ram()
+def test_ram_ok(ram_run):
+    r = ram_run()
     assert r['status'] == 'passed' and r['passes'] >= 2
 
 
-def test_ram_nothing_tested(ram):
-    r = ram(count=0)
-    assert r['status'] == 'inconclusive' and not r['stable']
+def test_ram_nothing_tested(ram_run):
+    assert ram_run(count=0)['status'] == 'inconclusive'
 
 
-def test_ram_bit_flip(ram):
+def test_ram_bit_flip(ram_run):
     def flip(blocks):
         if len(blocks) == 3:
             blocks[1][100] ^= 4
-    r = ram(on_block=flip)
+    r = ram_run(on_block=flip)
     assert r['status'] == 'failed'
-    assert r['error_details'][0]['block'] == 1 and r['error_details'][0]['bad_bytes'] == 1
+    assert r['errors'][0]['block'] == 1 and r['errors'][0]['bad_bytes'] == 1
 
 
-def test_ram_address_fault(ram):
+def test_ram_address_fault(ram_run):
     def alias(blocks):           # block 2 ends up with the data of block 0, same phase
         if len(blocks) == 3:
             blocks[2][:] = bytes(blocks[0])
-    assert ram(on_block=alias)['status'] == 'failed'
+    assert ram_run(on_block=alias)['status'] == 'failed'
 
 
-def test_ram_pages_are_unique(ram):
+def test_ram_pages_are_unique(ram_run):
     pages = []
-    ram(count=40, on_block=lambda b: pages.extend(
+    ram_run(count=40, on_block=lambda b: pages.extend(
         bytes(b[-1][i:i + 4096]) for i in range(0, len(b[-1]), 4096)))
     assert len(pages) == len(set(pages))
 
 
-def test_ram_stuck_bit_shows_only_in_last_read(ram, monkeypatch):
+def test_ram_stuck_bit_shows_only_in_last_read(ram_run, monkeypatch):
     """The bit can't change from its first value, and there is time for one pass only."""
     seen, stuck, clock = [], [], [0.0]
 
@@ -120,33 +204,66 @@ def test_ram_stuck_bit_shows_only_in_last_read(ram, monkeypatch):
         seen.append(blocks[-1])
         if len(seen) == 1:
             stuck.append(blocks[0][0] & 1)
-    monkeypatch.setattr(st.time, 'perf_counter', perf_counter)
-    r = ram(on_block=remember, duration_sec=1)
-    assert r['status'] == 'failed' and r['errors'] == 1
+    monkeypatch.setattr(time, 'perf_counter', perf_counter)
+    r = ram_run(on_block=remember, duration_sec=1)
+    assert r['status'] == 'failed' and r['error_count'] == 1
 
 
-def test_ram_swapped(ram, monkeypatch):
+def test_ram_swapped(ram_run, monkeypatch):
     values = iter([0])
-    monkeypatch.setattr(st, '_swapped_bytes', lambda: next(values, 50 * st._MB))
-    r = ram()
+    monkeypatch.setattr(P, 'swapped_bytes', lambda: next(values, 50 * MB))
+    r = ram_run()
     assert r['status'] == 'inconclusive' and r['swapped_mb'] == 50
 
 
+def test_ram_warns_if_swap_is_unknown(monkeypatch):
+    calls = []
+    monkeypatch.setattr(P, 'swapped_bytes', lambda: None)
+    monkeypatch.setattr(P, 'lock_memory', lambda block: False)
+    real = ram.psutil.virtual_memory()
+
+    def vm():
+        calls.append(1)
+        return SimpleNamespace(total=real.total, percent=1 if len(calls) < 5 else 99)
+    monkeypatch.setattr(ram.psutil, 'virtual_memory', vm)
+    r = st.ram_test(size_mb=1 / 16, duration_sec=0.1)
+    assert r['status'] == 'passed' and r['warnings'] and r['swapped_mb'] is None
+
+
 def test_ram_real_lock():
-    block = bytearray(65536)
-    if st._lock_memory(block):
-        assert st._lock_memory(block, unlock=True)
+    block = bytearray(MB)
+    locked = P.lock_memory(block)
+    if locked:
+        P.unlock_memory(block)
+    elif sys.platform == 'win32':
+        pytest.fail('VirtualLock refused 1 MiB')
 
 
 def test_ram_block_too_small():
     with pytest.raises(ValueError):
-        T.ram_test(size_mb=0)
+        st.ram_test(size_mb=0)
+
+
+def test_ram_benchmark_nothing_measured():
+    r = st.ram_benchmark(MB, 0)
+    assert r['status'] == 'inconclusive' and r['read_mb_s'] is None
+    check_shape(r)
 
 
 # ---- Disk ----
 
-def disk(path, **kw):
-    return T.disk_test(size=256 * 1024, path=str(path), **{'iterations': 3, **kw})
+@pytest.fixture
+def disk(tmp_path, monkeypatch):
+    monkeypatch.setattr(P, 'is_memory_fs', lambda path: False)
+
+    def run(**kw):
+        try:
+            r = st.disk_test(**{'size': 256 * 1024, 'iterations': 3, 'path': str(tmp_path), **kw})
+        finally:
+            assert not list(tmp_path.iterdir())
+        check_shape(r)
+        return r
+    return run
 
 
 def fails_with(code):
@@ -155,123 +272,153 @@ def fails_with(code):
     return fail
 
 
-def test_disk_ok(tmp_path):
-    r = disk(tmp_path)
-    assert r['status'] == 'passed' and len(r['write_dict']) == 3
-    assert not list(tmp_path.iterdir())
+@pytest.mark.parametrize('size', [1, 4095, 4096, 256 * 1024, 5 * MB + 7])
+def test_disk_ok(disk, size):
+    r = disk(size=size)
+    assert r['status'] == 'passed' and len(r['runs']) == 3
+    assert r['read_cache_bypassed'] is True or r['warnings']
 
 
-def test_disk_nothing_tested(tmp_path):
-    assert disk(tmp_path, iterations=0)['status'] == 'inconclusive'
+@pytest.mark.skipif(sys.platform not in ('win32', 'darwin', 'linux'), reason='unknown system')
+def test_disk_bypasses_cache(disk):
+    assert disk()['read_cache_bypassed'] is True
 
 
-def test_disk_lost_write(tmp_path, monkeypatch):
-    first, real = [], st._write_all
+def test_disk_nothing_tested(disk):
+    assert disk(iterations=0)['status'] == 'inconclusive'
 
-    def stale(f, data):
+
+def test_disk_in_ram_is_not_a_disk(disk, monkeypatch):
+    monkeypatch.setattr(P, 'is_memory_fs', lambda path: True)
+    r = disk()
+    assert r['status'] == 'inconclusive' and r['read_cache_bypassed'] is False
+
+
+def test_disk_lost_write(disk, monkeypatch):
+    first, real = [], P.write_file
+
+    def stale(path, data):
         first.append(data)
-        real(f, first[0])
-    monkeypatch.setattr(st, '_write_all', stale)
-    with pytest.warns(RuntimeWarning):
-        r = disk(tmp_path)
-    assert r['status'] == 'failed' and r['errors'] == 2
+        real(path, first[0])
+    monkeypatch.setattr(P, 'write_file', stale)
+    r = disk()
+    assert r['status'] == 'failed' and r['error_count'] == 2
 
 
-@pytest.mark.parametrize('func, stage', [('_write_all', 'write'), ('_read_all', 'read')])
-def test_disk_io_error(tmp_path, monkeypatch, func, stage):
-    monkeypatch.setattr(st, func, fails_with(errno.EIO))
-    with pytest.warns(RuntimeWarning):
-        r = disk(tmp_path, iterations=10)
-    assert r['status'] == 'failed' and r['errors'] == 3      # stops after three in a row
-    assert r['error_details'][0]['stage'] == stage
-    assert not list(tmp_path.iterdir())
+@pytest.mark.parametrize('func, stage', [('write_file', 'write'), ('read_file', 'read')])
+def test_disk_io_error(disk, monkeypatch, func, stage):
+    monkeypatch.setattr(P, func, fails_with(errno.EIO))
+    r = disk(iterations=10)
+    assert r['status'] == 'failed' and r['error_count'] == 3      # stops after three in a row
+    assert r['errors'][0]['stage'] == stage and r['write_mb_s'] is None
 
 
-def test_disk_full_is_not_a_drive_error(tmp_path, monkeypatch):
-    monkeypatch.setattr(st, '_write_all', fails_with(errno.ENOSPC))
+def test_disk_short_read(disk, monkeypatch):
+    monkeypatch.setattr(P, 'read_file', lambda path, buf: (0, True))
+    assert disk()['error_count'] == 3
+
+
+def test_disk_wrong_byte_count_with_right_data(disk, monkeypatch):
+    real = P.read_file
+    monkeypatch.setattr(P, 'read_file', lambda path, buf: (real(path, buf)[0] - 1, True))
+    assert disk()['error_count'] == 3
+
+
+def test_disk_full_is_not_a_drive_error(disk, monkeypatch):
+    monkeypatch.setattr(P, 'write_file', fails_with(errno.ENOSPC))
     with pytest.raises(OSError):
-        disk(tmp_path)
-    assert not list(tmp_path.iterdir())
+        disk()
 
 
-def test_disk_short_result_and_repeated_warning(tmp_path, monkeypatch):
-    monkeypatch.setattr(st, '_read_all', lambda f, buf: 0)
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('default')
-        for _ in range(2):
-            r = disk(tmp_path, debug=False)
-    write, read, write_time = r
-    assert r.status == 'failed' and not r.stable and r.errors == 3
-    assert len([w for w in caught if w.category is RuntimeWarning]) == 2
+# ---- Platforms and sensors ----
+
+@pytest.mark.parametrize('name, cls', [('linux', LinuxPlatform), ('win32', WindowsPlatform),
+                                       ('darwin', MacPlatform), ('freebsd14', platforms.Platform)])
+def test_detect(name, cls):
+    assert type(platforms.detect(name)) is cls
 
 
-# ---- Sensors and plots ----
+@linux_only
+def test_tmpfs_detection():
+    fs = {line.split(' - ')[1].split()[0] for line in open('/proc/self/mountinfo')}
+    if 'tmpfs' in fs and os.path.isdir('/dev/shm'):
+        assert LinuxPlatform().is_memory_fs('/dev/shm')
+    assert not LinuxPlatform().is_memory_fs('/proc')
 
-def temp(value):
-    return SimpleNamespace(current=value, label='')
+
+def test_windows_drive_errors():
+    p = WindowsPlatform()
+    exc = OSError(errno.EACCES, 'CRC')
+    assert not p.is_drive_error(exc)
+    exc.winerror = 23
+    assert p.is_drive_error(exc)
+
+
+class FakeSystem(platforms.Platform):
+    temps, fans, throttle, energy = [], {}, [], []
+
+    def cpu_temps(self): return self.temps
+    def fan_speeds(self): return self.fans
+    def throttle_ms(self): return list(self.throttle)
+    def energy_uj(self): return list(self.energy)
+    def energy_range_uj(self): return [1_000_000_000]
+
+
+@pytest.fixture
+def system(monkeypatch):
+    fake = FakeSystem()
+    monkeypatch.setattr(platforms, 'current', fake)
+    return fake
+
+
+def test_no_sensors_at_all(system, monkeypatch):
+    monkeypatch.setattr(telemetry, 'cpu_freqs', list)
+    r = telemetry.Telemetry('x').finish()
+    assert r['series']['x'] == [None] and r['series']['fans_rpm'] == {}
+    assert r['summary']['cpu_temp_max_c'] is None
+    assert set(r['unavailable']) == {'cpu_freq_mhz', 'cpu_freq_per_core', 'cpu_temp_c', 'cpu_temp_max_c',
+                                     'drive_temp_c', 'throttled_percent', 'cpu_power_w', 'fans_rpm'}
+
+
+def test_hottest_core_and_late_fan(system):
+    system.temps = [60, 90]
+    t = telemetry.Telemetry()
+    t.sample()
+    system.fans = {'fan 1': 3000}
+    t.sample()
+    r = t.finish()
+    assert r['summary']['cpu_temp_c'] == 75 and r['summary']['cpu_temp_max_c'] == 90
+    assert r['series']['fans_rpm'] == {'fan 1': [None, 3000]}
+
+
+def test_power_and_throttling_counters(system):
+    system.energy, system.throttle = [990_000_000], [1000]
+    t = telemetry.Telemetry()
+    t.last -= 2
+    system.energy, system.throttle = [30_000_000], [2000]      # the energy counter wraps
+    t.sample()
+    assert t.series['cpu_power_w'][0] == pytest.approx(20, rel=0.2)
+    assert t.series['throttled_percent'][0] == pytest.approx(50, rel=0.2)
 
 
 def test_drive_temperature_is_not_cpu_temperature(monkeypatch):
-    monkeypatch.setattr(st, '_sensors', lambda: {'nvme': [temp(40)], 'iwlwifi_1': [temp(50)]})
-    assert st.get_cpu_temperature() is None
-    t = st._Telemetry()
-    t.sample(1)
-    assert not t.temp and t.drive_temp == {1: 40}
+    from stresstify.platforms import linux
+    temp = SimpleNamespace(current=40, label='')
+    monkeypatch.setattr(linux.psutil, 'sensors_temperatures',
+                        lambda: {'nvme': [temp], 'iwlwifi_1': [temp]}, raising=False)
+    p = LinuxPlatform()
+    assert p.cpu_temps() == [] and p.drive_temp() == 40
 
 
-def test_hottest_core_and_fans(monkeypatch):
-    monkeypatch.setattr(st, '_sensors', lambda: {'coretemp': [temp(60), temp(90)]})
-    monkeypatch.setattr(st, 'get_fan_speeds', lambda: {'fan 1': 3000})
-    t = st._Telemetry()
-    t.sample(1)
-    s = t.summary()
-    assert s['average_temperature'] == 75 and s['max_temperature'] == 90
-    assert s['average_fan_rpm'] == {'fan 1': 3000}
+# ---- Example plots ----
 
-
-def test_power_and_throttling_counters(monkeypatch):
-    t = st._Telemetry()
-    t._rapl, t._rapl_range, t._throttle_files = ['e'], [1000_000_000], ['t']
-    t._counters = (time.perf_counter() - 2, [990_000_000], [1000])      # the energy counter wraps
-    monkeypatch.setattr(st, '_read_int', lambda p: {'e': 30_000_000, 't': 2000}[p])
-    t.sample(1)
-    assert t.power[1] == pytest.approx(20, rel=0.2)
-    assert t.throttle[1] == pytest.approx(50, rel=0.2)
-
-
-def test_no_sensors_at_all(monkeypatch):
-    monkeypatch.setattr(st, '_sensors', dict)
-    monkeypatch.setattr(st, 'get_fan_speeds', dict)
-    t = st._Telemetry()
-    t.sample(1)
-    s = t.summary()
-    assert s['max_temperature'] is None and s['average_fan_rpm'] == {}
-    assert 'Fans' not in [p[0] for p in st._panels(s)]
-
-
-RESULT = {'hash_rate_dict': {1: 10.0, 2: 12.0}, 'fan_rpm_dict': {'a': {1: 2000}, 'b': {1: 0}},
-          'max_temperature_dict': {1: 70.0}, 'cpu_load_per_core_dict': {1: [1.0] * 12}}
-
-
-def test_plot_metrics_saves_png(tmp_path):
+def test_example_plots(tmp_path, capsys):
     pytest.importorskip('matplotlib')
-    st.plot_metrics(RESULT, save_path=str(tmp_path / 'm.png'), show=False)
-    assert (tmp_path / 'm.png').stat().st_size > 1000
-
-
-def test_plot_metrics_console(capsys):
-    st.plot_metrics(RESULT, title='T', plot_type='console')
-    out = capsys.readouterr().out
-    assert 'Hash rate' in out and 'Fans' in out
-
-
-def test_bad_plot_type_fails_before_the_test():
-    start = time.perf_counter()
-    with pytest.raises(ValueError):
-        T.cpu_hash_test(duration_sec=5, plot_type='windwo')
-    assert time.perf_counter() - start < 1
-
-
-def test_ram_benchmark_short_run_still_has_telemetry():
-    r = T.ram_benchmark(size=st._MB, iterations=2)
-    assert len(r['write_speed_dict']) == 2 and r['cpu_load_dict']
+    pytest.importorskip('plotext')
+    sys.path.insert(0, str(ROOT.parent))
+    from examples import plots
+    for r in (st.ram_benchmark(MB, 2), st.disk_test(MB, 0, path=str(tmp_path))):
+        plots.draw_window(r, 'T', save_path=str(tmp_path / 'm.png'), show=False)
+        assert (tmp_path / 'm.png').stat().st_size > 1000
+        plots.draw_console(r, 'T')
+    assert 'Скорость' in capsys.readouterr().out
